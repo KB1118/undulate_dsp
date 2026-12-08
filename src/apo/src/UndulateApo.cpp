@@ -1,0 +1,401 @@
+#include "undulate/apo/UndulateApo.hpp"
+
+#include <ks.h>
+#include <ksmedia.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace undulate::apo {
+
+std::atomic<long> g_moduleObjectCount{0};
+
+namespace {
+
+bool isSupportedFloatFormat(const UNCOMPRESSEDAUDIOFORMAT& fmt) noexcept {
+    return IsEqualGUID(fmt.guidFormatType, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) &&
+           fmt.dwBytesPerSampleContainer == 4 &&
+           fmt.dwValidBitsPerSample == 32 &&
+           fmt.dwSamplesPerFrame >= 1 &&
+           fmt.dwSamplesPerFrame <= 8 &&
+           fmt.fFramesPerSecond >= 8000.0f &&
+           fmt.fFramesPerSecond <= 384000.0f;
+}
+
+DWORD defaultChannelMask(DWORD channels) noexcept {
+    switch (channels) {
+    case 1: return KSAUDIO_SPEAKER_MONO;
+    case 2: return KSAUDIO_SPEAKER_STEREO;
+    case 4: return KSAUDIO_SPEAKER_QUAD;
+    case 6: return KSAUDIO_SPEAKER_5POINT1;
+    case 8: return KSAUDIO_SPEAKER_7POINT1_SURROUND;
+    default: return 0;
+    }
+}
+
+} // namespace
+
+UndulateApo::UndulateApo() {
+    g_moduleObjectCount.fetch_add(1, std::memory_order_relaxed);
+    stagingConfig_.autoEq.curve.reserve(undulate::ipc::kMaxSharedCurvePoints);
+    undulate::ipc::initializeDefaultSharedConfig(sharedCfg_);
+    sharedMem_.openOrCreate(nullptr, true);
+}
+
+UndulateApo::~UndulateApo() {
+    sharedMem_.close();
+    g_moduleObjectCount.fetch_sub(1, std::memory_order_relaxed);
+}
+
+HRESULT UndulateApo::fillRegistrationProperties(APO_REG_PROPERTIES* props) noexcept {
+    if (props == nullptr) {
+        return E_POINTER;
+    }
+    props->clsid = CLSID_UndulateAPO;
+    props->Flags = static_cast<APO_FLAG>(
+        APO_FLAG_INPLACE |
+        APO_FLAG_SAMPLESPERFRAME_MUST_MATCH |
+        APO_FLAG_FRAMESPERSECOND_MUST_MATCH |
+        APO_FLAG_BITSPERSAMPLE_MUST_MATCH);
+    wcscpy_s(props->szFriendlyName, L"Undulate Audio Processor");
+    wcscpy_s(props->szCopyrightInfo, L"Undulate");
+    props->u32MajorVersion = 1;
+    props->u32MinorVersion = 0;
+    props->u32MinInputConnections = 1;
+    props->u32MaxInputConnections = 1;
+    props->u32MinOutputConnections = 1;
+    props->u32MaxOutputConnections = 1;
+    props->u32MaxInstances = 64;
+    props->u32NumAPOInterfaces = 4;
+    props->iidAPOInterfaceList[0] = __uuidof(IAudioProcessingObject);
+    props->iidAPOInterfaceList[1] = __uuidof(IAudioProcessingObjectRT);
+    props->iidAPOInterfaceList[2] = __uuidof(IAudioProcessingObjectConfiguration);
+    props->iidAPOInterfaceList[3] = __uuidof(IAudioSystemEffects2);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::QueryInterface(REFIID riid, void** ppvObject) {
+    if (ppvObject == nullptr) {
+        return E_POINTER;
+    }
+    *ppvObject = nullptr;
+
+    if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+        IsEqualIID(riid, __uuidof(IAudioProcessingObject))) {
+        *ppvObject = static_cast<IAudioProcessingObject*>(this);
+    } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObjectRT))) {
+        *ppvObject = static_cast<IAudioProcessingObjectRT*>(this);
+    } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObjectConfiguration))) {
+        *ppvObject = static_cast<IAudioProcessingObjectConfiguration*>(this);
+    } else if (IsEqualIID(riid, __uuidof(IAudioSystemEffects)) ||
+               IsEqualIID(riid, __uuidof(IAudioSystemEffects2))) {
+        *ppvObject = static_cast<IAudioSystemEffects2*>(this);
+    } else {
+        return E_NOINTERFACE;
+    }
+
+    AddRef();
+    return S_OK;
+}
+
+ULONG STDMETHODCALLTYPE UndulateApo::AddRef() {
+    return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+ULONG STDMETHODCALLTYPE UndulateApo::Release() {
+    const ULONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (next == 0) {
+        delete this;
+    }
+    return next;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::Reset() {
+    if (locked_) {
+        engine_.reset();
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::GetLatency(HNSTIME* pTime) {
+    if (pTime == nullptr) {
+        return E_POINTER;
+    }
+    const size_t latencySamples = engine_.autoEq().latencySamples();
+    const double rate = std::max(sampleRate_, 8000.0);
+    *pTime = static_cast<HNSTIME>((static_cast<double>(latencySamples) * 10000000.0) / rate);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::GetRegistrationProperties(APO_REG_PROPERTIES** ppRegProps) {
+    if (ppRegProps == nullptr) {
+        return E_POINTER;
+    }
+    *ppRegProps = nullptr;
+
+    const size_t allocBytes = sizeof(APO_REG_PROPERTIES) + 3 * sizeof(IID);
+    auto* props = static_cast<APO_REG_PROPERTIES*>(CoTaskMemAlloc(allocBytes));
+    if (props == nullptr) {
+        return E_OUTOFMEMORY;
+    }
+    std::memset(props, 0, allocBytes);
+    fillRegistrationProperties(props);
+    *ppRegProps = props;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::Initialize(UINT32 cbDataSize, BYTE* pbyData) {
+    if (initialized_) {
+        return APOERR_ALREADY_INITIALIZED;
+    }
+
+    if (pbyData != nullptr) {
+        if (cbDataSize < sizeof(APOInitBaseStruct)) {
+            return E_INVALIDARG;
+        }
+        const auto* base = reinterpret_cast<const APOInitBaseStruct*>(pbyData);
+        if (!IsEqualCLSID(base->clsid, CLSID_UndulateAPO)) {
+            return APOERR_INVALID_APO_CLSID;
+        }
+    }
+
+    if (!sharedMem_.isOpen()) {
+        sharedMem_.openOrCreate(nullptr, true);
+    }
+    initialized_ = true;
+    return S_OK;
+}
+
+HRESULT UndulateApo::negotiateFormat(
+    IAudioMediaType* pOppositeFormat,
+    IAudioMediaType* pRequestedFormat,
+    IAudioMediaType** ppSupportedFormat) const {
+    if (pRequestedFormat == nullptr || ppSupportedFormat == nullptr) {
+        return E_POINTER;
+    }
+    *ppSupportedFormat = nullptr;
+
+    UNCOMPRESSEDAUDIOFORMAT req{};
+    HRESULT hr = pRequestedFormat->GetUncompressedAudioFormat(&req);
+    if (FAILED(hr)) {
+        return APOERR_FORMAT_NOT_SUPPORTED;
+    }
+
+    UNCOMPRESSEDAUDIOFORMAT opp{};
+    bool hasOpposite = false;
+    if (pOppositeFormat != nullptr) {
+        if (FAILED(pOppositeFormat->GetUncompressedAudioFormat(&opp))) {
+            return APOERR_FORMAT_NOT_SUPPORTED;
+        }
+        hasOpposite = true;
+    }
+
+    const DWORD targetChannels = hasOpposite ? opp.dwSamplesPerFrame : std::clamp<DWORD>(req.dwSamplesPerFrame, 1, 8);
+    const float targetRate = hasOpposite ? opp.fFramesPerSecond : std::clamp(req.fFramesPerSecond, 8000.0f, 384000.0f);
+    const DWORD targetMask = hasOpposite ? opp.dwChannelMask : (req.dwChannelMask != 0 ? req.dwChannelMask : defaultChannelMask(targetChannels));
+
+    if (targetChannels < 1 || targetChannels > 8 || targetRate < 8000.0f || targetRate > 384000.0f) {
+        return APOERR_FORMAT_NOT_SUPPORTED;
+    }
+
+    const bool matchesTarget =
+        isSupportedFloatFormat(req) &&
+        req.dwSamplesPerFrame == targetChannels &&
+        std::abs(req.fFramesPerSecond - targetRate) < 1.0f;
+
+    if (matchesTarget) {
+        *ppSupportedFormat = pRequestedFormat;
+        pRequestedFormat->AddRef();
+        return S_OK;
+    }
+
+    UNCOMPRESSEDAUDIOFORMAT proposed{};
+    proposed.guidFormatType = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    proposed.dwSamplesPerFrame = targetChannels;
+    proposed.dwBytesPerSampleContainer = 4;
+    proposed.dwValidBitsPerSample = 32;
+    proposed.fFramesPerSecond = targetRate;
+    proposed.dwChannelMask = targetMask;
+
+    hr = CreateAudioMediaTypeFromUncompressedAudioFormat(&proposed, ppSupportedFormat);
+    if (FAILED(hr)) {
+        return APOERR_FORMAT_NOT_SUPPORTED;
+    }
+    return S_FALSE;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::IsInputFormatSupported(
+    IAudioMediaType* pOppositeFormat,
+    IAudioMediaType* pRequestedInputFormat,
+    IAudioMediaType** ppSupportedInputFormat) {
+    return negotiateFormat(pOppositeFormat, pRequestedInputFormat, ppSupportedInputFormat);
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::IsOutputFormatSupported(
+    IAudioMediaType* pOppositeFormat,
+    IAudioMediaType* pRequestedOutputFormat,
+    IAudioMediaType** ppSupportedOutputFormat) {
+    return negotiateFormat(pOppositeFormat, pRequestedOutputFormat, ppSupportedOutputFormat);
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::GetInputChannelCount(UINT32* pu32ChannelCount) {
+    if (pu32ChannelCount == nullptr) {
+        return E_POINTER;
+    }
+    *pu32ChannelCount = numChannels_;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
+    UINT32 u32NumInputConnections,
+    APO_CONNECTION_DESCRIPTOR** ppInputConnections,
+    UINT32 u32NumOutputConnections,
+    APO_CONNECTION_DESCRIPTOR** ppOutputConnections) {
+    if (locked_) {
+        return APOERR_APO_LOCKED;
+    }
+    if (u32NumInputConnections != 1 || u32NumOutputConnections != 1) {
+        return APOERR_NUM_CONNECTIONS_INVALID;
+    }
+    if (ppInputConnections == nullptr || ppOutputConnections == nullptr ||
+        ppInputConnections[0] == nullptr || ppOutputConnections[0] == nullptr ||
+        ppInputConnections[0]->pFormat == nullptr || ppOutputConnections[0]->pFormat == nullptr) {
+        return E_POINTER;
+    }
+
+    UNCOMPRESSEDAUDIOFORMAT inFmt{};
+    UNCOMPRESSEDAUDIOFORMAT outFmt{};
+    if (FAILED(ppInputConnections[0]->pFormat->GetUncompressedAudioFormat(&inFmt)) ||
+        FAILED(ppOutputConnections[0]->pFormat->GetUncompressedAudioFormat(&outFmt))) {
+        return APOERR_INVALID_CONNECTION_FORMAT;
+    }
+
+    if (!isSupportedFloatFormat(inFmt) || !isSupportedFloatFormat(outFmt) ||
+        inFmt.dwSamplesPerFrame != outFmt.dwSamplesPerFrame ||
+        std::abs(inFmt.fFramesPerSecond - outFmt.fFramesPerSecond) >= 1.0f) {
+        return APOERR_INVALID_CONNECTION_FORMAT;
+    }
+
+    numChannels_ = static_cast<UINT32>(inFmt.dwSamplesPerFrame);
+    sampleRate_ = static_cast<double>(inFmt.fFramesPerSecond);
+    maxFrameCount_ = std::max<UINT32>(
+        ppInputConnections[0]->u32MaxFrameCount,
+        ppOutputConnections[0]->u32MaxFrameCount);
+    maxFrameCount_ = std::max<UINT32>(maxFrameCount_, 256);
+
+    engine_.prepare(sampleRate_, maxFrameCount_);
+    lastConfigSeq_ = 0;
+    if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
+        undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
+        engine_.setConfig(stagingConfig_);
+    }
+
+    locked_ = true;
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::UnlockForProcess() {
+    if (!locked_) {
+        return APOERR_ALREADY_UNLOCKED;
+    }
+    locked_ = false;
+    engine_.reset();
+    return S_OK;
+}
+
+void STDMETHODCALLTYPE UndulateApo::APOProcess(
+    UINT32 u32NumInputConnections,
+    APO_CONNECTION_PROPERTY** ppInputConnections,
+    UINT32 u32NumOutputConnections,
+    APO_CONNECTION_PROPERTY** ppOutputConnections) {
+    if (!locked_ || u32NumInputConnections != 1 || u32NumOutputConnections != 1 ||
+        ppInputConnections == nullptr || ppOutputConnections == nullptr ||
+        ppInputConnections[0] == nullptr || ppOutputConnections[0] == nullptr) {
+        return;
+    }
+
+    APO_CONNECTION_PROPERTY* inConn = ppInputConnections[0];
+    APO_CONNECTION_PROPERTY* outConn = ppOutputConnections[0];
+    const UINT32 frameCount = inConn->u32ValidFrameCount;
+
+    if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
+        undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
+        engine_.setConfig(stagingConfig_);
+    }
+
+    auto* inBuf = reinterpret_cast<float*>(inConn->pBuffer);
+    auto* outBuf = reinterpret_cast<float*>(outConn->pBuffer);
+
+    if (frameCount == 0 || inBuf == nullptr || outBuf == nullptr) {
+        outConn->u32ValidFrameCount = 0;
+        outConn->u32BufferFlags = BUFFER_SILENT;
+        return;
+    }
+
+    if (inConn->u32BufferFlags == BUFFER_SILENT) {
+        const bool reverbNeedsTail = engine_.config().masterEnabled && engine_.config().reverberation.enabled;
+        if (!reverbNeedsTail) {
+            if (outBuf != inBuf) {
+                std::memset(outBuf, 0, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
+            }
+            outConn->u32ValidFrameCount = frameCount;
+            outConn->u32BufferFlags = BUFFER_SILENT;
+            return;
+        }
+        std::memset(outBuf, 0, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
+    } else if (outBuf != inBuf) {
+        std::memcpy(outBuf, inBuf, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
+    }
+
+    engine_.processInterleaved(outBuf, frameCount, numChannels_);
+
+    outConn->u32ValidFrameCount = frameCount;
+    outConn->u32BufferFlags = BUFFER_VALID;
+    totalProcessedFrames_ += frameCount;
+
+    const auto dspTel = engine_.telemetry();
+    undulate::ipc::SharedTelemetry tel{};
+    tel.inputPeakDb = dspTel.inputPeakDb;
+    tel.outputPeakDb = dspTel.outputPeakDb;
+    tel.limiterGainReductionDb = dspTel.limiterGainReductionDb;
+    tel.computedAutoInputGainDb = dspTel.computedAutoInputGainDb;
+    tel.sampleRate = dspTel.sampleRate;
+    tel.bufferSize = dspTel.bufferSize;
+    tel.processedFrames = totalProcessedFrames_;
+    tel.active = dspTel.active ? 1 : 0;
+    sharedMem_.writeTelemetry(tel);
+}
+
+UINT32 STDMETHODCALLTYPE UndulateApo::CalcInputFrames(UINT32 u32OutputFrameCount) {
+    return u32OutputFrameCount;
+}
+
+UINT32 STDMETHODCALLTYPE UndulateApo::CalcOutputFrames(UINT32 u32InputFrameCount) {
+    return u32InputFrameCount;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::GetEffectsList(
+    LPGUID* ppEffectsIds,
+    UINT* pcEffects,
+    HANDLE /*Event*/) {
+    if (ppEffectsIds == nullptr || pcEffects == nullptr) {
+        return E_POINTER;
+    }
+    *ppEffectsIds = nullptr;
+    *pcEffects = 0;
+
+    if (!engine_.config().masterEnabled) {
+        return S_OK;
+    }
+
+    auto* guids = static_cast<LPGUID>(CoTaskMemAlloc(sizeof(GUID)));
+    if (guids == nullptr) {
+        return E_OUTOFMEMORY;
+    }
+    guids[0] = GUID_UndulateEqualizerEffect;
+    *ppEffectsIds = guids;
+    *pcEffects = 1;
+    return S_OK;
+}
+
+} // namespace undulate::apo
