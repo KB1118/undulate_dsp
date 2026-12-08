@@ -33,6 +33,10 @@ void AutoEqConvolver::prepare(double sampleRate, size_t partitionSize) {
     accumLeft_.assign(fftSize_, Fft::Complex(0.0, 0.0));
     accumRight_.assign(fftSize_, Fft::Complex(0.0, 0.0));
     ifftOut_.assign(fftSize_, 0.0f);
+    cepstralSpectrum_.assign(cepstralFft_.size(), Fft::Complex(0.0, 0.0));
+    impulseScratch_.assign(impulseLength_, 0.0f);
+    partitionPadded_.assign(fftSize_, 0.0f);
+    config_.curve.reserve(256);
 
     reset();
     rebuildImpulseResponse();
@@ -62,8 +66,9 @@ void AutoEqConvolver::reset() {
 }
 
 void AutoEqConvolver::setConfig(const AutoEqConfig& config) {
-    config_ = config;
-    config_.strength = std::clamp(config_.strength, 0.0f, 1.0f);
+    config_.enabled = config.enabled;
+    config_.strength = std::clamp(config.strength, 0.0f, 1.0f);
+    config_.curve.assign(config.curve.begin(), config.curve.end());
     rebuildImpulseResponse();
 }
 
@@ -91,7 +96,8 @@ void AutoEqConvolver::rebuildImpulseResponse() {
     }
 
     const size_t nCep = cepstralFft_.size();
-    std::vector<Fft::Complex> spectrum(nCep, Fft::Complex(0.0, 0.0));
+    auto& spectrum = cepstralSpectrum_;
+    std::fill(spectrum.begin(), spectrum.end(), Fft::Complex(0.0, 0.0));
 
     // Sample log-interpolated target magnitude response on cepstral grid.
     const double binHz = sampleRate_ / static_cast<double>(nCep);
@@ -127,7 +133,8 @@ void AutoEqConvolver::rebuildImpulseResponse() {
     cepstralFft_.inverse(spectrum);
 
     // Truncate to impulseLength_ with a smooth half-Hann taper over the last 10% to prevent ripple.
-    std::vector<float> impulse(impulseLength_, 0.0f);
+    auto& impulse = impulseScratch_;
+    std::fill(impulse.begin(), impulse.end(), 0.0f);
     const size_t taperLen = std::max<size_t>(32, impulseLength_ / 10);
     const size_t taperStart = impulseLength_ - taperLen;
     for (size_t n = 0; n < impulseLength_; ++n) {
@@ -141,7 +148,7 @@ void AutoEqConvolver::rebuildImpulseResponse() {
     }
 
     // Partition impulse into frequency-domain blocks of size fftSize_.
-    std::vector<float> padded(fftSize_, 0.0f);
+    auto& padded = partitionPadded_;
     for (size_t p = 0; p < numPartitions_; ++p) {
         std::fill(padded.begin(), padded.end(), 0.0f);
         const size_t offset = p * partitionSize_;

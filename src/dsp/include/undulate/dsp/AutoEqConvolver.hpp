@@ -66,11 +66,14 @@ private:
     size_t outWritePos_ = 0;
     size_t outAvailable_ = 0;
 
-    // Pre-allocated scratch buffers for audio thread
+    // Pre-allocated scratch buffers for audio thread & impulse rebuild
     std::vector<Fft::Complex> fftWork_;
     std::vector<Fft::Complex> accumLeft_;
     std::vector<Fft::Complex> accumRight_;
     std::vector<float> ifftOut_;
+    std::vector<Fft::Complex> cepstralSpectrum_;
+    std::vector<float> impulseScratch_;
+    std::vector<float> partitionPadded_;
 };
 
 } // namespace undulate::dsp

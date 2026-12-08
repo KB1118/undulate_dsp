@@ -1,0 +1,43 @@
+#pragma once
+
+#include "undulate/ipc/SharedDspState.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace undulate::ipc {
+
+// Cross-process memory-mapped transport between UndulateService, UndulateTray, and UndulateAPO.
+class SharedMemoryTransport {
+public:
+    SharedMemoryTransport() = default;
+    ~SharedMemoryTransport();
+
+    SharedMemoryTransport(const SharedMemoryTransport&) = delete;
+    SharedMemoryTransport& operator=(const SharedMemoryTransport&) = delete;
+
+    // Opens existing mapping or creates a new one.
+    // If mappingName is nullptr, tries Global\UndulateDspSharedMemory then Local\UndulateDspSharedMemory.
+    bool openOrCreate(const wchar_t* mappingName = nullptr, bool createIfMissing = true);
+    void close();
+
+    bool isOpen() const noexcept { return view_ != nullptr; }
+    const std::wstring& activeMappingName() const noexcept { return activeName_; }
+
+    void writeConfig(const SharedDspConfig& cfg);
+    bool readConfigIfChanged(uint64_t& lastSeq, SharedDspConfig& out) const noexcept;
+    bool readConfig(SharedDspConfig& out) const noexcept;
+
+    void writeRuntimeInfo(const SharedRuntimeInfo& info);
+    bool readRuntimeInfo(SharedRuntimeInfo& out) const noexcept;
+
+    void writeTelemetry(const SharedTelemetry& telemetry);
+    bool readTelemetry(SharedTelemetry& out) const noexcept;
+
+private:
+    void* mappingHandle_ = nullptr;
+    SharedDspMemory* view_ = nullptr;
+    std::wstring activeName_;
+};
+
+} // namespace undulate::ipc
