@@ -4,6 +4,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot "build_and_test.ps1")
 
 $DistDir = Join-Path $Root "dist\Undulate"
+Get-Process -Name "UndulateTray" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($DistDir, [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
 if (Test-Path $DistDir) {
     Remove-Item $DistDir -Recurse -Force
 }

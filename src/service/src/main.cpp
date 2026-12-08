@@ -179,20 +179,28 @@ int installWindowsService() {
         return 1;
     }
 
+    // Depend only on AudioEndpointBuilder (not Audiosrv) so restarting Audiosrv
+    // when hooking a newly connected audio device never stops UndulateService.
     SC_HANDLE svc = CreateServiceW(
         scm, kServiceName, kServiceDisplayName,
         SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-        cmdLine.c_str(), nullptr, nullptr, L"Audiosrv\0", nullptr, nullptr);
+        cmdLine.c_str(), nullptr, nullptr, L"AudioEndpointBuilder\0", nullptr, nullptr);
 
     if (svc == nullptr) {
         if (GetLastError() == ERROR_SERVICE_EXISTS) {
             svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
+            if (svc != nullptr) {
+                ChangeServiceConfigW(
+                    svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                    cmdLine.c_str(), nullptr, nullptr, L"AudioEndpointBuilder\0",
+                    nullptr, nullptr, kServiceDisplayName);
+            }
         }
     }
 
     if (svc == nullptr) {
-        std::wcerr << L"CreateServiceW failed. Error: " << GetLastError() << L"\n";
+        std::wcerr << L"CreateServiceW/OpenServiceW failed. Error: " << GetLastError() << L"\n";
         CloseServiceHandle(scm);
         return 1;
     }
@@ -201,10 +209,34 @@ int installWindowsService() {
     desc.lpDescription = const_cast<LPWSTR>(L"Manages Undulate system-wide audio endpoints and volume synchronization.");
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
-    StartServiceW(svc, 0, nullptr);
+    SERVICE_STATUS status{};
+    if (QueryServiceStatus(svc, &status) && status.dwCurrentState != SERVICE_RUNNING) {
+        if (!StartServiceW(svc, 0, nullptr)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_SERVICE_ALREADY_RUNNING) {
+                std::wcerr << L"StartServiceW failed. Error: " << err << L"\n";
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return 1;
+            }
+        }
+        for (int i = 0; i < 30; ++i) {
+            if (!QueryServiceStatus(svc, &status) || status.dwCurrentState == SERVICE_RUNNING) {
+                break;
+            }
+            Sleep(200);
+        }
+        if (status.dwCurrentState != SERVICE_RUNNING) {
+            std::wcerr << L"UndulateService did not reach SERVICE_RUNNING (state=" << status.dwCurrentState << L")\n";
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 1;
+        }
+    }
+
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    std::wcout << L"UndulateService installed and started.\n";
+    std::wcout << L"UndulateService installed and running.\n";
     return 0;
 }
 

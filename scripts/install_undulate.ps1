@@ -70,6 +70,10 @@ Write-Host "Installing and starting UndulateService..."
 if ($LASTEXITCODE -ne 0) {
     throw "UndulateService --install-service failed"
 }
+$svcCheck = Get-Service -Name "UndulateService" -ErrorAction Stop
+if ($svcCheck.Status -ne "Running") {
+    throw "UndulateService is not running (status: $($svcCheck.Status))"
+}
 
 Write-Host "Enabling Launch at startup and starting UndulateTray (un-elevated)..."
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Undulate" -Value "`"$TrayExe`""
