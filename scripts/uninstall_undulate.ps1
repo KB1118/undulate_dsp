@@ -25,10 +25,19 @@ if (Test-Path $SvcExe) {
     & $SvcExe --restore-all
 }
 
+Write-Host "Releasing UndulateAPO.dll from Windows Audio..."
+Stop-Service -Name "Audiosrv" -Force -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt 20; $i++) {
+    if (-not (Get-Process -Name "audiodg" -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 200
+}
+
 if (Test-Path $ApoDll) {
     Write-Host "Unregistering UndulateAPO.dll..."
     Start-Process -FilePath "regsvr32.exe" -ArgumentList "/u /s `"$ApoDll`"" -Wait | Out-Null
 }
+
+Start-Service -Name "Audiosrv" -ErrorAction SilentlyContinue
 
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Undulate" -ErrorAction SilentlyContinue
 

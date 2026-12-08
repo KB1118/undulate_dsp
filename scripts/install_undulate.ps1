@@ -36,7 +36,16 @@ $svc = Get-Service -Name "UndulateService" -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -ne "Stopped") {
     Stop-Service -Name "UndulateService" -Force -ErrorAction SilentlyContinue
 }
-Start-Sleep -Milliseconds 400
+$audioWasRunning = ((Get-Service -Name "Audiosrv" -ErrorAction SilentlyContinue).Status -eq "Running")
+if (Test-Path (Join-Path $InstallDir "UndulateAPO.dll")) {
+    Write-Host "Stopping Windows Audio temporarily to release UndulateAPO.dll..."
+    Stop-Service -Name "Audiosrv" -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20; $i++) {
+        if (-not (Get-Process -Name "audiodg" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 200
+    }
+}
+Start-Sleep -Milliseconds 300
 
 Write-Host "Installing files to $InstallDir..."
 New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir "assets"), (Join-Path $InstallDir "web") | Out-Null
@@ -63,6 +72,11 @@ Write-Host "Attaching UndulateAPO to active audio endpoints..."
 & $SvcExe --hook-all
 if ($LASTEXITCODE -ne 0) {
     throw "UndulateService --hook-all failed"
+}
+
+if ($audioWasRunning -and (Get-Service -Name "Audiosrv" -ErrorAction SilentlyContinue).Status -ne "Running") {
+    Write-Host "Starting Windows Audio..."
+    Start-Service -Name "Audiosrv"
 }
 
 Write-Host "Installing and starting UndulateService..."
