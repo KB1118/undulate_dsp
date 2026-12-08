@@ -16,6 +16,7 @@ if (-not $isAdmin) {
     exit $LASTEXITCODE
 }
 
+try {
 $Root = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
     if (Test-Path (Join-Path $Root "UndulateAPO.dll")) {
@@ -70,8 +71,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "UndulateService --install-service failed"
 }
 
-Write-Host "Enabling Launch at startup and starting UndulateTray..."
+Write-Host "Enabling Launch at startup and starting UndulateTray (un-elevated)..."
 Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Undulate" -Value "`"$TrayExe`""
-Start-Process -FilePath $TrayExe
+Start-Process -FilePath "explorer.exe" -ArgumentList "`"$TrayExe`""
+Start-Sleep -Milliseconds 900
+
+$verifyScript = Join-Path $PSScriptRoot "verify_system.ps1"
+if (Test-Path $verifyScript) {
+    Write-Host ""
+    & $verifyScript
+}
 
 Write-Host "`nUndulate installed and running! Check the system tray icon."
+} catch {
+    Write-Host "`nINSTALL FAILED: $($_.Exception.Message)" -ForegroundColor Red
+    Read-Host "Press Enter to close"
+    exit 1
+}

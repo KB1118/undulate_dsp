@@ -20,7 +20,7 @@ Copy-Item (Join-Path $PSScriptRoot "verify_system.ps1") (Join-Path $DistDir "scr
 
 @"
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_undulate.ps1" -SourceDir "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_undulate.ps1" -SourceDir "%~dp0."
 pause
 "@ | Set-Content -Path (Join-Path $DistDir "Install-Undulate.cmd") -Encoding ASCII
 

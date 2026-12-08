@@ -266,16 +266,20 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (arg == L"--hook-all") {
             bool anyModified = false;
+            bool anyFailed = false;
             const auto results = undulate::service::EndpointRegistryHook::attachAllRenderEndpoints(anyModified);
             for (const auto& r : results) {
                 std::wcout << L"Endpoint " << r.endpointGuid << L": "
                            << (r.alreadyHooked ? L"already hooked" : (r.modified ? L"hooked" : r.errorMessage))
                            << L"\n";
+                if (!r.alreadyHooked && !r.modified) {
+                    anyFailed = true;
+                }
             }
             if (anyModified) {
                 undulate::service::EndpointRegistryHook::restartWindowsAudioService();
             }
-            return 0;
+            return anyFailed ? 1 : 0;
         }
         if (arg == L"--restore-all") {
             bool anyModified = false;

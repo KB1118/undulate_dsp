@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 
+#include <aclapi.h>
 #include <algorithm>
 #include <cwctype>
 #include <vector>
@@ -175,13 +176,123 @@ void restoreDisableProtectedAudioDg(bool& modified) {
         return;
     }
     HKEY hAudio = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kAudioGlobalRoot, 0, KEY_READ | KEY_WRITE, &hAudio) == ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kAudioGlobalRoot, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hAudio) == ERROR_SUCCESS) {
         restoreRawValue(hAudio, hBackup, kDisableProtectedAudioDg, L"had_disable_protected_dg");
         RegCloseKey(hAudio);
         modified = true;
     }
     RegCloseKey(hBackup);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
+}
+
+bool enablePrivilege(const wchar_t* privName) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return false;
+    }
+    LUID luid{};
+    bool ok = false;
+    if (LookupPrivilegeValueW(nullptr, privName, &luid)) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr) != FALSE &&
+             GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(token);
+    return ok;
+}
+
+bool grantFxKeyWriteAccess(const std::wstring& fxPath) {
+    enablePrivilege(SE_TAKE_OWNERSHIP_NAME);
+    enablePrivilege(SE_RESTORE_NAME);
+    enablePrivilege(SE_BACKUP_NAME);
+
+    HKEY hDac = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, READ_CONTROL | WRITE_DAC, &hDac);
+    if (rc == ERROR_ACCESS_DENIED) {
+        HKEY hOwn = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, WRITE_OWNER, &hOwn) == ERROR_SUCCESS) {
+            SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+            PSID adminSid = nullptr;
+            if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                         0, 0, 0, 0, 0, 0, &adminSid)) {
+                SetSecurityInfo(hOwn, SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION, adminSid, nullptr, nullptr, nullptr);
+                FreeSid(adminSid);
+            }
+            RegCloseKey(hOwn);
+        }
+        rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, READ_CONTROL | WRITE_DAC, &hDac);
+    }
+    if (rc != ERROR_SUCCESS) {
+        return false;
+    }
+
+    PACL oldDacl = nullptr;
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    bool granted = false;
+    if (GetSecurityInfo(hDac, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, &oldDacl, nullptr, &pSd) == ERROR_SUCCESS) {
+        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+        PSID sysSid = nullptr;
+        PSID adminSid = nullptr;
+        AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sysSid);
+        AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                 0, 0, 0, 0, 0, 0, &adminSid);
+
+        EXPLICIT_ACCESSW ea[2]{};
+        DWORD count = 0;
+        if (sysSid) {
+            ea[count].grfAccessPermissions = KEY_READ | KEY_SET_VALUE;
+            ea[count].grfAccessMode = GRANT_ACCESS;
+            ea[count].grfInheritance = NO_INHERITANCE;
+            ea[count].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea[count].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+            ea[count].Trustee.ptstrName = reinterpret_cast<LPWSTR>(sysSid);
+            ++count;
+        }
+        if (adminSid) {
+            ea[count].grfAccessPermissions = KEY_READ | KEY_SET_VALUE;
+            ea[count].grfAccessMode = GRANT_ACCESS;
+            ea[count].grfInheritance = NO_INHERITANCE;
+            ea[count].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea[count].Trustee.TrusteeType = TRUSTEE_IS_ALIAS;
+            ea[count].Trustee.ptstrName = reinterpret_cast<LPWSTR>(adminSid);
+            ++count;
+        }
+
+        PACL newDacl = nullptr;
+        if (count > 0 && SetEntriesInAclW(count, ea, oldDacl, &newDacl) == ERROR_SUCCESS) {
+            if (SetSecurityInfo(hDac, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, newDacl, nullptr) == ERROR_SUCCESS) {
+                granted = true;
+            }
+            LocalFree(newDacl);
+        }
+        if (sysSid) FreeSid(sysSid);
+        if (adminSid) FreeSid(adminSid);
+        if (pSd) LocalFree(pSd);
+    }
+
+    RegCloseKey(hDac);
+    return granted;
+}
+
+LONG openFxPropertiesForSetValue(const std::wstring& fxPath, HKEY& outKey) {
+    outKey = nullptr;
+    LONG rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &outKey);
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        rc = RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, nullptr,
+            REG_OPTION_NON_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &outKey, nullptr);
+    }
+    if (rc == ERROR_ACCESS_DENIED) {
+        if (grantFxKeyWriteAccess(fxPath)) {
+            rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &outKey);
+        }
+    }
+    return rc;
 }
 
 } // namespace
@@ -229,9 +340,7 @@ EndpointHookResult EndpointRegistryHook::attachToEndpoint(const std::wstring& en
 
     const std::wstring fxPath = std::wstring(kMmRenderRoot) + L"\\" + endpointGuid + L"\\FxProperties";
     HKEY hFx = nullptr;
-    const LONG openRc = RegCreateKeyExW(
-        HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, nullptr,
-        REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, nullptr, &hFx, nullptr);
+    const LONG openRc = openFxPropertiesForSetValue(fxPath, hFx);
     if (openRc != ERROR_SUCCESS) {
         res.errorMessage = L"Failed to open FxProperties (need SYSTEM/Admin privilege), code=" + std::to_wstring(openRc);
         return res;
@@ -362,7 +471,7 @@ bool EndpointRegistryHook::restoreAllBackups(bool& anyModified) {
         }
         const std::wstring fxPath = std::wstring(kMmRenderRoot) + L"\\" + guid + L"\\FxProperties";
         HKEY hFx = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath.c_str(), 0, KEY_READ | KEY_WRITE, &hFx) == ERROR_SUCCESS) {
+        if (openFxPropertiesForSetValue(fxPath, hFx) == ERROR_SUCCESS) {
             restoreRawValue(hFx, hSubBackup, kValEndpointEffectClsid, L"had_endpoint_clsid");
             restoreRawValue(hFx, hSubBackup, kValCompositeEndpointClsid, L"had_composite_clsid");
             restoreRawValue(hFx, hSubBackup, kValEfxProcessingModes, L"had_efx_modes");
