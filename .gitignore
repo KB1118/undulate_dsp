@@ -1,0 +1,27 @@
+# Build outputs
+build/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.tlog
+*.lastbuildstate
+.vs/
+
+# Node / Web UI
+node_modules/
+dist/
+.vite/
+
+# Generated test artifacts
+tests/output/
+*.wav
+
+# Local reference screenshots
+android_references/
