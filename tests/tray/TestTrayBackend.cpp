@@ -242,12 +242,18 @@ UNDULATE_TEST(HttpWsServerApiAndConfigUpdate) {
     EXPECT_TRUE(rSet.status == 200);
     EXPECT_TRUE(pm.settings().themeMode == "light");
 
-    // 5. GET /api/curve-preview
+    // 5. GET /api/curve-preview & /api/devices
     const auto rCurve = localHttpRequest(port, L"GET", L"/api/curve-preview");
     EXPECT_TRUE(rCurve.status == 200);
     json::Value curveJson;
     EXPECT_TRUE(json::parse(rCurve.body, curveJson));
     EXPECT_TRUE(curveJson.get("frequencies")->asArray().size() == 97);
+
+    const auto rDevices = localHttpRequest(port, L"GET", L"/api/devices");
+    EXPECT_TRUE(rDevices.status == 200);
+    json::Value devJson;
+    EXPECT_TRUE(json::parse(rDevices.body, devJson));
+    EXPECT_TRUE(devJson.get("devices")->isArray());
 
     srv.stop();
     std::filesystem::remove_all(testDir, ec);

@@ -85,6 +85,14 @@ export interface DeviceInfo {
   windowsVolumeDb: number;
 }
 
+export interface AudioEndpointItem {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isHooked: boolean;
+  volumeDb: number;
+}
+
 export interface AppSettings {
   launchAtStartup: boolean;
   themeMode: ThemeMode;

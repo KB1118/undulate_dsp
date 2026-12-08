@@ -97,8 +97,7 @@ UndulateApo::UndulateApo(IUnknown* pUnkOuter)
     g_moduleObjectCount.fetch_add(1, std::memory_order_relaxed);
     stagingConfig_.autoEq.curve.reserve(undulate::ipc::kMaxSharedCurvePoints);
     undulate::ipc::initializeDefaultSharedConfig(sharedCfg_);
-    const bool shmOk = sharedMem_.openOrCreate(nullptr, true);
-    traceLog("Ctor outer=%p shmOk=%d mapping=%ls", pUnkOuter, shmOk ? 1 : 0, sharedMem_.activeMappingName().c_str());
+    sharedMem_.openOrCreate(nullptr, true);
 }
 
 UndulateApo::~UndulateApo() {
@@ -153,9 +152,6 @@ HRESULT STDMETHODCALLTYPE UndulateApo::nonDelegatingQueryInterface(REFIID riid, 
                IsEqualIID(riid, __uuidof(IAudioSystemEffects2))) {
         *ppvObject = static_cast<IAudioSystemEffects2*>(this);
     } else {
-        wchar_t iidBuf[64]{};
-        StringFromGUID2(riid, iidBuf, 64);
-        traceLog("QI E_NOINTERFACE %ls", iidBuf);
         return E_NOINTERFACE;
     }
 
@@ -243,7 +239,6 @@ HRESULT STDMETHODCALLTYPE UndulateApo::Initialize(UINT32 cbDataSize, BYTE* pbyDa
     if (!sharedMem_.isOpen()) {
         sharedMem_.openOrCreate(nullptr, true);
     }
-    traceLog("Initialize OK cb=%u mapping=%ls", cbDataSize, sharedMem_.activeMappingName().c_str());
     initialized_ = true;
     return S_OK;
 }
@@ -288,7 +283,6 @@ HRESULT UndulateApo::negotiateFormat(
     if (matchesTarget) {
         *ppSupportedFormat = pRequestedFormat;
         pRequestedFormat->AddRef();
-        traceLog("negotiateFormat S_OK ch=%u rate=%.0f", req.dwSamplesPerFrame, req.fFramesPerSecond);
         return S_OK;
     }
 
@@ -305,7 +299,6 @@ HRESULT UndulateApo::negotiateFormat(
         traceLog("negotiateFormat FAILED create");
         return APOERR_FORMAT_NOT_SUPPORTED;
     }
-    traceLog("negotiateFormat S_FALSE proposed ch=%u rate=%.0f (req bits=%u)", targetChannels, targetRate, req.dwValidBitsPerSample);
     return S_FALSE;
 }
 
@@ -377,7 +370,6 @@ HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
 
     locked_ = true;
     loggedFirstProcess_ = false;
-    traceLog("LockForProcess OK ch=%u rate=%.0f maxFrames=%u", numChannels_, sampleRate_, maxFrameCount_);
     return S_OK;
 }
 
@@ -408,14 +400,10 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
     if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
         undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
         engine_.setConfig(stagingConfig_);
-        traceLog("APOProcess config updated seq=%llu master=%u autoEq=%u geq=%u",
-                 static_cast<unsigned long long>(lastConfigSeq_),
-                 sharedCfg_.masterEnabled, sharedCfg_.autoEqEnabled, sharedCfg_.graphicEqEnabled);
     }
 
     if (!loggedFirstProcess_) {
         loggedFirstProcess_ = true;
-        traceLog("APOProcess first frameCount=%u flags=%u", frameCount, static_cast<unsigned>(inConn->u32BufferFlags));
     }
 
     auto* inBuf = reinterpret_cast<float*>(inConn->pBuffer);

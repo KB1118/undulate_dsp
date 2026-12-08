@@ -1,4 +1,5 @@
 #include "undulate/tray/HttpWsServer.hpp"
+#include "undulate/service/EndpointMonitor.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -30,6 +31,24 @@ std::string trimStr(std::string s) {
     size_t e = s.size();
     while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
     return s.substr(b, e - b);
+}
+
+std::string wideToUtf8Str(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8ToWideStr(const std::string& s) {
+    if (s.empty()) return {};
+    const int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (len <= 1) return {};
+    std::wstring out(static_cast<size_t>(len - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), len);
+    return out;
 }
 
 std::string urlDecode(const std::string& in) {
@@ -355,6 +374,49 @@ void HttpWsServer::handleHttpRequest(
     if (method == "GET" && path == "/api/curve-preview") {
         sendHttpResponse(clientSock, 200, "OK", "application/json; charset=utf-8",
                          profiles_.buildCurvePreviewJson().dump(false));
+        return;
+    }
+
+    if (method == "GET" && path == "/api/devices") {
+        auto* mon = new undulate::service::EndpointMonitor(false, false);
+        const auto list = mon->listActiveEndpoints();
+        mon->Release();
+        json::Array arr;
+        for (const auto& ep : list) {
+            json::Object o;
+            o["id"] = wideToUtf8Str(ep.id);
+            o["name"] = wideToUtf8Str(ep.friendlyName);
+            o["isDefault"] = ep.isDefault;
+            o["isHooked"] = ep.isHooked;
+            o["volumeDb"] = static_cast<double>(ep.volumeDb);
+            arr.emplace_back(std::move(o));
+        }
+        json::Object resp;
+        resp["devices"] = std::move(arr);
+        sendHttpResponse(clientSock, 200, "OK", "application/json; charset=utf-8", json::Value(resp).dump());
+        return;
+    }
+
+    if (method == "POST" && path == "/api/device/set-default") {
+        json::Value req;
+        if (!json::parse(body, req) || !req.isObject()) {
+            sendHttpResponse(clientSock, 400, "Bad Request", "application/json", "{\"error\":\"Invalid JSON\"}");
+            return;
+        }
+        const std::string devId = req.getString("deviceId");
+        const std::string devName = req.getString("deviceName");
+        if (!undulate::service::EndpointMonitor::setDefaultEndpoint(utf8ToWideStr(devId))) {
+            sendHttpResponse(clientSock, 500, "Internal Server Error", "application/json",
+                             "{\"error\":\"Failed to switch Windows default audio device\"}");
+            return;
+        }
+        if (!devId.empty()) {
+            profiles_.onActiveDeviceChanged(devId, devName);
+        }
+        if (onSyncDeviceRequested_) onSyncDeviceRequested_();
+        notifyUpdate();
+        sendHttpResponse(clientSock, 200, "OK", "application/json; charset=utf-8",
+                         profiles_.buildStateJson().dump(false));
         return;
     }
 

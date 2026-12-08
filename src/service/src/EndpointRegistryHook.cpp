@@ -425,14 +425,15 @@ std::vector<EndpointHookResult> EndpointRegistryHook::attachAllRenderEndpoints(b
     DWORD subLen = 128;
     while (RegEnumKeyExW(hRender, index++, subName, &subLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
         const std::wstring guid = subName;
-        // Only hook active/enabled devices (DeviceState == 1)
+        // Hook both active (1) and unplugged/paired (8, e.g. Bluetooth / 3.5mm jacks)
+        // endpoints so plugging in or connecting them later works without restarting Audiosrv.
         HKEY hDev = nullptr;
         DWORD devState = 0;
         if (RegOpenKeyExW(hRender, guid.c_str(), 0, KEY_READ, &hDev) == ERROR_SUCCESS) {
             readRegDword(hDev, L"DeviceState", devState);
             RegCloseKey(hDev);
         }
-        if (devState == 1) {
+        if (devState == 1 || devState == 8) {
             auto r = attachToEndpoint(guid);
             if (r.modified) {
                 anyModified = true;

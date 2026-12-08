@@ -32,6 +32,7 @@ public:
     uint16_t boundPort() const noexcept { return boundPort_; }
 
     void setOnStateChanged(StateChangedCallback cb) { onStateChanged_ = std::move(cb); }
+    void setOnSyncDeviceRequested(StateChangedCallback cb) { onSyncDeviceRequested_ = std::move(cb); }
     void broadcastState();
 
 private:
@@ -57,6 +58,7 @@ private:
     ProfileManager& profiles_;
     std::filesystem::path webRootDir_;
     StateChangedCallback onStateChanged_;
+    StateChangedCallback onSyncDeviceRequested_;
 
     std::atomic<bool> running_{false};
     uintptr_t listenSock_ = ~uintptr_t(0);

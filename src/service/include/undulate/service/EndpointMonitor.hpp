@@ -33,14 +33,19 @@ class EndpointMonitor final
     : public IMMNotificationClient,
       public IAudioEndpointVolumeCallback {
 public:
-    explicit EndpointMonitor(bool autoHookEndpoints = false);
+    explicit EndpointMonitor(bool autoHookEndpoints = false, bool publishSharedMemory = true);
     ~EndpointMonitor();
 
     bool start();
     void stop();
 
+    // Polls current default render device & volume (safety fallback if OS misses callback).
+    void pollDefaultEndpoint();
+    void currentDefaultDevice(std::wstring& outId, std::wstring& outName, float& outVolDb, float& outVolScalar);
+
     std::vector<AudioEndpointInfo> listActiveEndpoints();
     bool rescanAndHookIfNeeded();
+    static bool setDefaultEndpoint(const std::wstring& deviceId);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -64,6 +69,7 @@ private:
 
     std::atomic<ULONG> refCount_{1};
     bool autoHookEndpoints_ = false;
+    bool publishSharedMemory_ = true;
     bool comInitialized_ = false;
     bool started_ = false;
 

@@ -1,4 +1,4 @@
-import type { AppSettings, AppState, AutoEqSearchEntry, CurvePreview, DspConfig } from './types';
+import type { AppSettings, AppState, AudioEndpointItem, AutoEqSearchEntry, CurvePreview, DspConfig } from './types';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -17,6 +17,12 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getState: () => jsonFetch<AppState>('/api/state'),
+  getDevices: () => jsonFetch<{ devices: AudioEndpointItem[] }>('/api/devices'),
+  setDefaultDevice: (deviceId: string, deviceName: string) =>
+    jsonFetch<AppState>('/api/device/set-default', {
+      method: 'POST',
+      body: JSON.stringify({ deviceId, deviceName })
+    }),
   getCurvePreview: () => jsonFetch<CurvePreview>('/api/curve-preview'),
   updateConfig: (partial: Partial<DspConfig>) =>
     jsonFetch<AppState>('/api/config', { method: 'POST', body: JSON.stringify(partial) }),

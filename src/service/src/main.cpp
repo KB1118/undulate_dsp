@@ -146,7 +146,9 @@ void WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     setServiceState(SERVICE_RUNNING);
     std::thread pipeThread(runPipeServer, monitor, g_stopEvent);
-    WaitForSingleObject(g_stopEvent, INFINITE);
+    while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
+        monitor->pollDefaultEndpoint();
+    }
 
     if (pipeThread.joinable()) {
         pipeThread.join();

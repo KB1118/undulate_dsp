@@ -2,6 +2,7 @@
 #include "undulate/service/EndpointRegistryHook.hpp"
 
 #include <functiondiscoverykeys_devpkey.h>
+#include <mmreg.h>
 
 #include <algorithm>
 #include <cstring>
@@ -38,8 +39,8 @@ std::wstring queryDeviceFriendlyName(IMMDevice* device) {
 
 } // namespace
 
-EndpointMonitor::EndpointMonitor(bool autoHookEndpoints)
-    : autoHookEndpoints_(autoHookEndpoints) {}
+EndpointMonitor::EndpointMonitor(bool autoHookEndpoints, bool publishSharedMemory)
+    : autoHookEndpoints_(autoHookEndpoints), publishSharedMemory_(publishSharedMemory) {}
 
 EndpointMonitor::~EndpointMonitor() {
     stop();
@@ -53,7 +54,9 @@ bool EndpointMonitor::start() {
         comInitialized_ = true;
     }
 
-    sharedMem_.openOrCreate(nullptr, true);
+    if (publishSharedMemory_) {
+        sharedMem_.openOrCreate(nullptr, true);
+    }
 
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator_)))) {
@@ -138,7 +141,7 @@ void EndpointMonitor::bindDefaultEndpoint() {
 
 void EndpointMonitor::publishStateToSharedMemory(
     const std::wstring& id, const std::wstring& name, float volDb, float volScalar) {
-    if (!sharedMem_.isOpen()) return;
+    if (!publishSharedMemory_ || !sharedMem_.isOpen()) return;
 
     undulate::ipc::SharedRuntimeInfo info{};
     const std::string idUtf8 = wideToUtf8(id);
@@ -161,6 +164,101 @@ void EndpointMonitor::publishStateToSharedMemory(
             sharedMem_.writeConfig(cfg);
         }
     }
+}
+
+void EndpointMonitor::currentDefaultDevice(
+    std::wstring& outId, std::wstring& outName, float& outVolDb, float& outVolScalar) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    outId = currentDeviceId_;
+    outName = currentDeviceName_;
+    outVolDb = currentVolumeDb_;
+    outVolScalar = currentVolumeScalar_;
+}
+
+void EndpointMonitor::pollDefaultEndpoint() {
+    if (!started_ || enumerator_ == nullptr) return;
+
+    std::wstring id;
+    float volDb = 0.0f;
+    float volScalar = 1.0f;
+    IMMDevice* defDev = nullptr;
+    if (SUCCEEDED(enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev != nullptr) {
+        LPWSTR rawId = nullptr;
+        if (SUCCEEDED(defDev->GetId(&rawId)) && rawId != nullptr) {
+            id = rawId;
+            CoTaskMemFree(rawId);
+        }
+        IAudioEndpointVolume* vol = nullptr;
+        if (SUCCEEDED(defDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                       reinterpret_cast<void**>(&vol))) && vol != nullptr) {
+            vol->GetMasterVolumeLevel(&volDb);
+            vol->GetMasterVolumeLevelScalar(&volScalar);
+            vol->Release();
+        }
+        defDev->Release();
+    }
+
+    bool changedDevice = false;
+    bool changedVol = false;
+    std::wstring curName;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        changedDevice = (id != currentDeviceId_);
+        changedVol = (std::abs(volDb - currentVolumeDb_) > 0.2f || std::abs(volScalar - currentVolumeScalar_) > 0.01f);
+        if (!changedDevice && changedVol) {
+            currentVolumeDb_ = volDb;
+            currentVolumeScalar_ = volScalar;
+            curName = currentDeviceName_;
+        }
+    }
+
+    if (changedDevice) {
+        bindDefaultEndpoint();
+    } else if (changedVol) {
+        publishStateToSharedMemory(id, curName, volDb, volScalar);
+    }
+}
+
+bool EndpointMonitor::setDefaultEndpoint(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+
+    struct DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8") IPolicyConfig : public IUnknown {
+        virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+        virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+        virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+    };
+
+    static constexpr CLSID kClsidPolicyConfig = {
+        0x870AF99C, 0x171D, 0x4F9E, {0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9}
+    };
+    static constexpr IID kIidPolicyConfig = {
+        0xF8679F50, 0x850A, 0x41CF, {0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8}
+    };
+
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IPolicyConfig* policy = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(kClsidPolicyConfig, nullptr, CLSCTX_ALL, kIidPolicyConfig,
+                                   reinterpret_cast<void**>(&policy))) && policy != nullptr) {
+        const HRESULT h1 = policy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        const HRESULT h2 = policy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        policy->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        ok = SUCCEEDED(h1) || SUCCEEDED(h2);
+        policy->Release();
+    }
+    if (SUCCEEDED(hrCo)) {
+        CoUninitialize();
+    }
+    return ok;
 }
 
 bool EndpointMonitor::rescanAndHookIfNeeded() {
@@ -301,7 +399,7 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceRemoved(LPCWSTR /*pwstrDevice
 
 HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDefaultDeviceChanged(
     EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) {
-    if (flow == eRender && role == eConsole) {
+    if (flow == eRender && (role == eConsole || role == eMultimedia)) {
         bindDefaultEndpoint();
     }
     return S_OK;

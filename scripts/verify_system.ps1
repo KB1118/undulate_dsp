@@ -24,8 +24,15 @@ if (Test-Path $SvcExe) {
 
 $apoLog = "C:\ProgramData\Undulate\apo.log"
 if (Test-Path $apoLog) {
-    Write-Host "`n7. Recent APO Trace (C:\ProgramData\Undulate\apo.log):"
-    Get-Content $apoLog -Tail 12
-} else {
-    Write-Host "`n7. APO Trace: (no log yet - play audio to trigger audiodg)"
+    Write-Host "`n7. APO Diagnostic Log (C:\ProgramData\Undulate\apo.log):"
+    Get-Content $apoLog -Tail 10
+}
+
+try {
+    $st = Invoke-RestMethod -Uri "http://127.0.0.1:48123/api/state" -TimeoutSec 2
+    Write-Host "`n8. Live Tray / Engine State:"
+    Write-Host "   Active Device:    $($st.device.name) ($($st.device.windowsVolumeDb) dB)"
+    Write-Host "   APO Active:       $($st.telemetry.apoActive) (Rate=$($st.telemetry.sampleRate) Hz, Frames=$($st.telemetry.processedFrames))"
+} catch {
+    Write-Host "`n8. Live Tray / Engine State: (Web API not reachable on port 48123)"
 }
