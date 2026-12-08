@@ -25,6 +25,9 @@ public:
             AddRef();
             return S_OK;
         }
+        wchar_t iidBuf[64]{};
+        StringFromGUID2(riid, iidBuf, 64);
+        undulate::apo::UndulateApo::traceLog("ClassFactory::QI E_NOINTERFACE %ls", iidBuf);
         return E_NOINTERFACE;
     }
 
@@ -41,6 +44,9 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppvObject) override {
+        wchar_t iidBuf[64]{};
+        StringFromGUID2(riid, iidBuf, 64);
+        undulate::apo::UndulateApo::traceLog("ClassFactory::CreateInstance riid=%ls outer=%p", iidBuf, pUnkOuter);
         if (ppvObject == nullptr) return E_POINTER;
         *ppvObject = nullptr;
         if (pUnkOuter != nullptr) return CLASS_E_NOAGGREGATION;
@@ -49,6 +55,7 @@ public:
         if (apo == nullptr) return E_OUTOFMEMORY;
 
         const HRESULT hr = apo->QueryInterface(riid, ppvObject);
+        undulate::apo::UndulateApo::traceLog("ClassFactory::CreateInstance hr=0x%08X", static_cast<unsigned>(hr));
         apo->Release();
         return hr;
     }
@@ -141,11 +148,13 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
-    undulate::apo::UndulateApo::traceLog("DllGetClassObject called");
+    wchar_t iidBuf[64]{};
+    StringFromGUID2(riid, iidBuf, 64);
     auto* factory = new (std::nothrow) UndulateClassFactory();
     if (factory == nullptr) return E_OUTOFMEMORY;
 
     const HRESULT hr = factory->QueryInterface(riid, ppv);
+    undulate::apo::UndulateApo::traceLog("DllGetClassObject riid=%ls hr=0x%08X", iidBuf, static_cast<unsigned>(hr));
     factory->Release();
     return hr;
 }
