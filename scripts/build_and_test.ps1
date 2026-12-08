@@ -79,7 +79,7 @@ $TrayTestSources = $TrayCoreSources + @(
 
 function Invoke-MsvcBuild($ObjDir, $ExtraFlags, $Sources, $Libs) {
     $SrcArgs = ($Sources | ForEach-Object { "`"$_`"" }) -join " "
-    $Cmd = "call `"$VcVars`" >nul && cl.exe /nologo /MP /std:c++20 /EHsc /O2 /W4 /WX- /D_UNICODE /DUNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I`"src\dsp\include`" /I`"src\ipc\include`" /I`"src\apo\include`" /I`"src\service\include`" /I`"src\tray\include`" /I`"tests\dsp`" /Fo`"$ObjDir\\`" $ExtraFlags $SrcArgs /link $Libs"
+    $Cmd = "call `"$VcVars`" >nul && cl.exe /nologo /MP /MT /std:c++20 /EHsc /O2 /W4 /WX- /D_UNICODE /DUNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I`"src\dsp\include`" /I`"src\ipc\include`" /I`"src\apo\include`" /I`"src\service\include`" /I`"src\tray\include`" /I`"tests\dsp`" /Fo`"$ObjDir\\`" $ExtraFlags $SrcArgs /link $Libs"
     cmd.exe /c $Cmd
     if ($LASTEXITCODE -ne 0) {
         throw "MSVC build failed in $ObjDir (exit code $LASTEXITCODE)"

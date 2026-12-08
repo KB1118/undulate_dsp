@@ -16,8 +16,11 @@ namespace {
 
 constexpr wchar_t kMmRenderRoot[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render";
 constexpr wchar_t kBackupRoot[] = L"SOFTWARE\\Undulate\\Backups";
+constexpr wchar_t kAudioGlobalRoot[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+constexpr wchar_t kDisableProtectedAudioDg[] = L"DisableProtectedAudioDG";
 
 // Windows FxProperties value names (PKEY_FX_*, PKEY_CompositeFX_*, PKEY_EFX_*, PKEY_AudioEndpoint_Disable_SysFx)
+constexpr wchar_t kValFxAssociation[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
 constexpr wchar_t kValEndpointEffectClsid[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
 constexpr wchar_t kValCompositeEndpointClsid[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
 constexpr wchar_t kValEfxProcessingModes[] = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
@@ -25,6 +28,7 @@ constexpr wchar_t kValApplyToBluetooth[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d
 constexpr wchar_t kValApplyToUsb[] = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},31";
 constexpr wchar_t kValDisableSysFx[] = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 constexpr wchar_t kModeDefaultGuid[] = L"{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+constexpr wchar_t kKsNodeTypeAnyGuid[] = L"{00000000-0000-0000-0000-000000000000}";
 
 bool equalsIgnoreCase(const std::wstring& a, const std::wstring& b) {
     if (a.size() != b.size()) return false;
@@ -135,6 +139,51 @@ bool containsGuid(const std::vector<std::wstring>& list, const std::wstring& tar
     return false;
 }
 
+void ensureDisableProtectedAudioDg(bool& modified) {
+    HKEY hAudio = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kAudioGlobalRoot, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_READ | KEY_WRITE, nullptr, &hAudio, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+
+    DWORD currentVal = 0;
+    const bool alreadyOne = readRegDword(hAudio, kDisableProtectedAudioDg, currentVal) && currentVal == 1;
+    if (!alreadyOne) {
+        const std::wstring backupPath = std::wstring(kBackupRoot) + L"\\_GlobalAudio";
+        HKEY hBackup = nullptr;
+        DWORD disp = 0;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, backupPath.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_READ | KEY_WRITE, nullptr, &hBackup, &disp) == ERROR_SUCCESS) {
+            if (disp == REG_CREATED_NEW_KEY) {
+                backupRawValue(hAudio, hBackup, kDisableProtectedAudioDg, L"had_disable_protected_dg");
+            }
+            RegCloseKey(hBackup);
+        }
+        DWORD one = 1;
+        if (RegSetValueExW(hAudio, kDisableProtectedAudioDg, 0, REG_DWORD,
+                           reinterpret_cast<const BYTE*>(&one), sizeof(one)) == ERROR_SUCCESS) {
+            modified = true;
+        }
+    }
+    RegCloseKey(hAudio);
+}
+
+void restoreDisableProtectedAudioDg(bool& modified) {
+    const std::wstring backupPath = std::wstring(kBackupRoot) + L"\\_GlobalAudio";
+    HKEY hBackup = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, backupPath.c_str(), 0, KEY_READ, &hBackup) != ERROR_SUCCESS) {
+        return;
+    }
+    HKEY hAudio = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kAudioGlobalRoot, 0, KEY_READ | KEY_WRITE, &hAudio) == ERROR_SUCCESS) {
+        restoreRawValue(hAudio, hBackup, kDisableProtectedAudioDg, L"had_disable_protected_dg");
+        RegCloseKey(hAudio);
+        modified = true;
+    }
+    RegCloseKey(hBackup);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, backupPath.c_str());
+}
+
 } // namespace
 
 std::wstring EndpointRegistryHook::extractEndpointGuid(const std::wstring& wasapiEndpointId) {
@@ -205,7 +254,8 @@ EndpointHookResult EndpointRegistryHook::attachToEndpoint(const std::wstring& en
         RegCloseKey(hBackup);
     }
 
-    // Preserve any existing single EndpointEffectClsid by promoting it into CompositeFX list
+    // Preserve any existing single EndpointEffectClsid by promoting it into CompositeFX list,
+    // and remove legacy single key only if we promoted it to CompositeFX.
     std::vector<std::wstring> composite;
     readRegMultiSz(hFx, kValCompositeEndpointClsid, composite);
 
@@ -214,21 +264,23 @@ EndpointHookResult EndpointRegistryHook::attachToEndpoint(const std::wstring& en
         if (!containsGuid(composite, existingSingle)) {
             composite.push_back(existingSingle);
         }
+        RegDeleteValueW(hFx, kValEndpointEffectClsid);
     }
 
     if (!containsGuid(composite, undulate::ipc::kUndulateApoClsidStrW)) {
         composite.push_back(undulate::ipc::kUndulateApoClsidStrW);
     }
 
-    // Set both EndpointEffectClsid (if previously absent) and CompositeFX_EndpointEffectClsid
-    if (existingSingle.empty()) {
-        const std::wstring clsid = undulate::ipc::kUndulateApoClsidStrW;
-        RegSetValueExW(
-            hFx, kValEndpointEffectClsid, 0, REG_SZ,
-            reinterpret_cast<const BYTE*>(clsid.c_str()),
-            static_cast<DWORD>((clsid.size() + 1) * sizeof(wchar_t)));
-    }
+    // Use CompositeFX_EndpointEffectClsid (REG_MULTI_SZ) cleanly without writing conflicting legacy ,7.
     writeRegMultiSz(hFx, kValCompositeEndpointClsid, composite);
+
+    std::wstring assoc;
+    if (!readRegSz(hFx, kValFxAssociation, assoc) || assoc.empty()) {
+        RegSetValueExW(
+            hFx, kValFxAssociation, 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(kKsNodeTypeAnyGuid),
+            static_cast<DWORD>((wcslen(kKsNodeTypeAnyGuid) + 1) * sizeof(wchar_t)));
+    }
 
     // Ensure AUDIO_SIGNALPROCESSINGMODE_DEFAULT is enabled for EFX streaming
     std::vector<std::wstring> modes;
@@ -251,6 +303,7 @@ EndpointHookResult EndpointRegistryHook::attachToEndpoint(const std::wstring& en
 
 std::vector<EndpointHookResult> EndpointRegistryHook::attachAllRenderEndpoints(bool& anyModified) {
     anyModified = false;
+    ensureDisableProtectedAudioDg(anyModified);
     std::vector<EndpointHookResult> results;
 
     HKEY hRender = nullptr;
@@ -302,6 +355,7 @@ bool EndpointRegistryHook::restoreAllBackups(bool& anyModified) {
 
     bool allOk = true;
     for (const auto& guid : guids) {
+        if (guid == L"_GlobalAudio") continue;
         HKEY hSubBackup = nullptr;
         if (RegOpenKeyExW(hBackups, guid.c_str(), 0, KEY_READ, &hSubBackup) != ERROR_SUCCESS) {
             continue;
@@ -325,6 +379,7 @@ bool EndpointRegistryHook::restoreAllBackups(bool& anyModified) {
     }
 
     RegCloseKey(hBackups);
+    restoreDisableProtectedAudioDg(anyModified);
     return allOk;
 }
 

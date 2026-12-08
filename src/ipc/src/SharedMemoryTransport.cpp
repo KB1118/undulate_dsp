@@ -13,15 +13,15 @@ namespace undulate::ipc {
 namespace {
 
 HANDLE createSharedMappingWithDacl(const wchar_t* name, DWORD size, bool& createdNew) {
-    // Allow SYSTEM (SY), Local Service / audiodg (LS), and Authenticated Users (AU) full access
-    // so the Tray app, Service, and APO DLL inside audiodg.exe can communicate without UAC.
+    // Allow SYSTEM (SY), Local Service (LS), NT SERVICE\Audiosrv, and Authenticated Users (AU)
+    // full access so Tray, Service, and APO DLL inside audiodg.exe communicate cleanly across sessions.
     PSECURITY_DESCRIPTOR pSd = nullptr;
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
 
     const BOOL sddlOk = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;AU)",
+        L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;S-1-5-80-3139157870-2983391045-3678747466-658725711-975953008)(A;;GA;;;AU)",
         SDDL_REVISION_1,
         &pSd,
         nullptr);

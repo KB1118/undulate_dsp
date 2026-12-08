@@ -25,6 +25,7 @@ target_include_directories(undulate_dsp PUBLIC
 )
 
 if (MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(undulate_dsp PRIVATE /W4 /WX- /O2 /fp:fast)
 else()
     target_compile_options(undulate_dsp PRIVATE -Wall -Wextra -O2)

@@ -275,7 +275,13 @@ void TrayApp::updateTrayIcon() {
 }
 
 void TrayApp::syncDeviceAndVolume() {
+    profiles_.ensureGlobalSharedMemorySynced();
     const auto rt = profiles_.readRuntimeInfo();
+    if (rt.serviceRunning != 0 && localEndpointMonitor_ != nullptr) {
+        localEndpointMonitor_->stop();
+        localEndpointMonitor_->Release();
+        localEndpointMonitor_ = nullptr;
+    }
     if (rt.activeEndpointId[0] != '\0') {
         const std::string devId(rt.activeEndpointId);
         const std::string devName(rt.activeEndpointName);

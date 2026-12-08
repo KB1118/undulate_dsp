@@ -22,6 +22,7 @@ public:
     void close();
 
     bool isOpen() const noexcept { return view_ != nullptr; }
+    bool isGlobalMapping() const noexcept { return activeName_ == kDefaultSharedMemoryNameW; }
     const std::wstring& activeMappingName() const noexcept { return activeName_; }
 
     void writeConfig(const SharedDspConfig& cfg);

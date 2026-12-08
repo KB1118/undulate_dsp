@@ -25,15 +25,26 @@ A clean, system-wide audio equalizer and DSP suite for Windows 10/11 (x64), runn
 ## Project Milestones
 
 - [x] **Milestone 1**: Repository setup & C++20 DSP core (`src/dsp`, `tests/dsp`)
-- [ ] **Milestone 2**: Windows APO (`WinUndulateAPO.dll` / `UndulateAPO.dll`) & endpoint monitoring service
-- [ ] **Milestone 3**: System tray app, per-device profile manager, AutoEq database & local WebSocket/HTTP host
-- [ ] **Milestone 4**: Material 3 Web UI (Light & Dark themes)
-- [ ] **Milestone 5**: Windows x64 installer & end-to-end hardware verification
+- [x] **Milestone 2**: Windows APO (`UndulateAPO.dll`) & endpoint monitoring service (`UndulateService.exe`)
+- [x] **Milestone 3**: System tray app (`UndulateTray.exe`), per-device profile manager, AutoEq database & local HTTP/WebSocket host
+- [x] **Milestone 4**: Material 3 Web UI (Light & Dark themes)
+- [x] **Milestone 5**: Windows x64 packaging, install/uninstall automation & end-to-end verification
 
-## Building & Testing (Milestone 1 — C++20 DSP Core)
-
-Requires Visual Studio 2022 (MSVC C++20) or CMake 3.20+.
+## Building, Packaging & Installing
 
 ```powershell
+# Build all binaries, Web UI, and run unit + integration tests
 powershell -ExecutionPolicy Bypass -File scripts/build_and_test.ps1
+
+# Package self-contained distribution into dist\Undulate\
+powershell -ExecutionPolicy Bypass -File scripts/build_dist.ps1
+
+# Install system-wide (prompts UAC once, registers APO, hooks audio endpoints, starts service & tray)
+powershell -ExecutionPolicy Bypass -File scripts/install_undulate.ps1
+
+# Verify system status
+powershell -ExecutionPolicy Bypass -File scripts/verify_system.ps1
+
+# Uninstall & restore original Windows audio endpoint settings
+powershell -ExecutionPolicy Bypass -File scripts/uninstall_undulate.ps1
 ```

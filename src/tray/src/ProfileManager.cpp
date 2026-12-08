@@ -623,6 +623,23 @@ undulate::ipc::SharedRuntimeInfo ProfileManager::readRuntimeInfo() const {
     return info;
 }
 
+bool ProfileManager::ensureGlobalSharedMemorySynced() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sharedMem_.isGlobalMapping()) {
+        return true;
+    }
+    undulate::ipc::SharedMemoryTransport globalMem;
+    if (!globalMem.openOrCreate(undulate::ipc::kDefaultSharedMemoryNameW, false)) {
+        return false;
+    }
+    globalMem.close();
+    if (sharedMem_.openOrCreate(undulate::ipc::kDefaultSharedMemoryNameW, false)) {
+        pushActiveConfigToSharedMemory();
+        return true;
+    }
+    return false;
+}
+
 json::Value ProfileManager::dspConfigToJson(const undulate::dsp::DspConfig& cfg) {
     json::Object root;
     root["masterEnabled"] = cfg.masterEnabled;
