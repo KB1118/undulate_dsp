@@ -18,6 +18,7 @@ obj/
 node_modules/
 dist/
 .vite/
+/web/
 
 # Generated test artifacts
 tests/output/

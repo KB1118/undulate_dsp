@@ -106,6 +106,19 @@ try {
     Write-Host "6/6 Building Undulate Tray backend tests..."
     Invoke-MsvcBuild "build\tests" "/Fe`"build\tests\undulate_tray_tests.exe`"" $TrayTestSources "ws2_32.lib winhttp.lib bcrypt.lib ole32.lib uuid.lib advapi32.lib"
 
+    Write-Host "7/7 Building Material 3 Web UI (src/web -> web/)..."
+    Push-Location (Join-Path $Root "src\web")
+    try {
+        if (-not (Test-Path "node_modules")) {
+            npm install
+            if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+        }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "Web UI build failed" }
+    } finally {
+        Pop-Location
+    }
+
     Write-Host "`nRunning DSP unit tests..."
     & (Join-Path $Root "build\dsp\undulate_dsp_tests.exe")
     if ($LASTEXITCODE -ne 0) { throw "DSP tests failed" }

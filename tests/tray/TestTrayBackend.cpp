@@ -199,6 +199,11 @@ UNDULATE_TEST(HttpWsServerApiAndConfigUpdate) {
     const uint16_t port = srv.boundPort();
     EXPECT_TRUE(port != 0);
 
+    // 0. GET / serves compiled Material 3 Web UI
+    const auto rRoot = localHttpRequest(port, L"GET", L"/");
+    EXPECT_TRUE(rRoot.status == 200);
+    EXPECT_TRUE(rRoot.body.find("<title>Undulate</title>") != std::string::npos);
+
     // 1. GET /api/state
     const auto rState = localHttpRequest(port, L"GET", L"/api/state");
     EXPECT_TRUE(rState.status == 200);
