@@ -92,12 +92,13 @@ DWORD defaultChannelMask(DWORD channels) noexcept {
 
 } // namespace
 
-UndulateApo::UndulateApo() {
+UndulateApo::UndulateApo(IUnknown* pUnkOuter)
+    : pUnkOuter_(pUnkOuter != nullptr ? pUnkOuter : static_cast<IUnknown*>(&innerUnknown_)) {
     g_moduleObjectCount.fetch_add(1, std::memory_order_relaxed);
     stagingConfig_.autoEq.curve.reserve(undulate::ipc::kMaxSharedCurvePoints);
     undulate::ipc::initializeDefaultSharedConfig(sharedCfg_);
     const bool shmOk = sharedMem_.openOrCreate(nullptr, true);
-    traceLog("Ctor shmOk=%d mapping=%ls", shmOk ? 1 : 0, sharedMem_.activeMappingName().c_str());
+    traceLog("Ctor outer=%p shmOk=%d mapping=%ls", pUnkOuter, shmOk ? 1 : 0, sharedMem_.activeMappingName().c_str());
 }
 
 UndulateApo::~UndulateApo() {
@@ -132,14 +133,17 @@ HRESULT UndulateApo::fillRegistrationProperties(APO_REG_PROPERTIES* props) noexc
     return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE UndulateApo::QueryInterface(REFIID riid, void** ppvObject) {
+HRESULT STDMETHODCALLTYPE UndulateApo::nonDelegatingQueryInterface(REFIID riid, void** ppvObject) {
     if (ppvObject == nullptr) {
         return E_POINTER;
     }
     *ppvObject = nullptr;
 
-    if (IsEqualIID(riid, __uuidof(IUnknown)) ||
-        IsEqualIID(riid, __uuidof(IAudioProcessingObject))) {
+    if (IsEqualIID(riid, __uuidof(IUnknown))) {
+        *ppvObject = static_cast<IUnknown*>(&innerUnknown_);
+        nonDelegatingAddRef();
+        return S_OK;
+    } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObject))) {
         *ppvObject = static_cast<IAudioProcessingObject*>(this);
     } else if (IsEqualIID(riid, __uuidof(IAudioProcessingObjectRT))) {
         *ppvObject = static_cast<IAudioProcessingObjectRT*>(this);
@@ -159,16 +163,28 @@ HRESULT STDMETHODCALLTYPE UndulateApo::QueryInterface(REFIID riid, void** ppvObj
     return S_OK;
 }
 
-ULONG STDMETHODCALLTYPE UndulateApo::AddRef() {
+ULONG STDMETHODCALLTYPE UndulateApo::nonDelegatingAddRef() {
     return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-ULONG STDMETHODCALLTYPE UndulateApo::Release() {
+ULONG STDMETHODCALLTYPE UndulateApo::nonDelegatingRelease() {
     const ULONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (next == 0) {
         delete this;
     }
     return next;
+}
+
+HRESULT STDMETHODCALLTYPE UndulateApo::QueryInterface(REFIID riid, void** ppvObject) {
+    return pUnkOuter_->QueryInterface(riid, ppvObject);
+}
+
+ULONG STDMETHODCALLTYPE UndulateApo::AddRef() {
+    return pUnkOuter_->AddRef();
+}
+
+ULONG STDMETHODCALLTYPE UndulateApo::Release() {
+    return pUnkOuter_->Release();
 }
 
 HRESULT STDMETHODCALLTYPE UndulateApo::Reset() {

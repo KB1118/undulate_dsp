@@ -49,14 +49,16 @@ public:
         undulate::apo::UndulateApo::traceLog("ClassFactory::CreateInstance riid=%ls outer=%p", iidBuf, pUnkOuter);
         if (ppvObject == nullptr) return E_POINTER;
         *ppvObject = nullptr;
-        if (pUnkOuter != nullptr) return CLASS_E_NOAGGREGATION;
+        if (pUnkOuter != nullptr && !IsEqualIID(riid, __uuidof(IUnknown))) {
+            return E_INVALIDARG;
+        }
 
-        auto* apo = new (std::nothrow) undulate::apo::UndulateApo();
+        auto* apo = new (std::nothrow) undulate::apo::UndulateApo(pUnkOuter);
         if (apo == nullptr) return E_OUTOFMEMORY;
 
-        const HRESULT hr = apo->QueryInterface(riid, ppvObject);
+        const HRESULT hr = apo->nonDelegatingQueryInterface(riid, ppvObject);
         undulate::apo::UndulateApo::traceLog("ClassFactory::CreateInstance hr=0x%08X", static_cast<unsigned>(hr));
-        apo->Release();
+        apo->nonDelegatingRelease();
         return hr;
     }
 

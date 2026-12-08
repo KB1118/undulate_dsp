@@ -238,6 +238,39 @@ UNDULATE_TEST(ApoComInstantiationFormatNegotiationAndProcessing) {
         apoCfg->Release();
         apoRt->Release();
         apo->Release();
+
+        // Also verify COM aggregation (pUnkOuter != nullptr, used by Windows Audio Engine)
+        struct MockOuter final : public IUnknown {
+            IUnknown* inner = nullptr;
+            ULONG refs = 1;
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                if (IsEqualIID(riid, __uuidof(IUnknown))) {
+                    *ppv = static_cast<IUnknown*>(this);
+                    AddRef();
+                    return S_OK;
+                }
+                return inner ? inner->QueryInterface(riid, ppv) : E_NOINTERFACE;
+            }
+            ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+            ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+        } mockOuter;
+
+        IClassFactory* aggFactory = nullptr;
+        EXPECT_TRUE(SUCCEEDED(pGetClassObj(undulate::apo::CLSID_UndulateAPO, __uuidof(IClassFactory),
+                                           reinterpret_cast<void**>(&aggFactory))));
+        EXPECT_TRUE(SUCCEEDED(aggFactory->CreateInstance(&mockOuter, __uuidof(IUnknown),
+                                                         reinterpret_cast<void**>(&mockOuter.inner))));
+        aggFactory->Release();
+        EXPECT_TRUE(mockOuter.inner != nullptr);
+
+        IAudioProcessingObject* aggApo = nullptr;
+        EXPECT_TRUE(SUCCEEDED(mockOuter.QueryInterface(__uuidof(IAudioProcessingObject),
+                                                       reinterpret_cast<void**>(&aggApo))));
+        EXPECT_TRUE(aggApo != nullptr);
+        EXPECT_TRUE(mockOuter.refs == 2);
+        aggApo->Release();
+        EXPECT_TRUE(mockOuter.refs == 1);
+        mockOuter.inner->Release();
     }
 
     EXPECT_TRUE(pCanUnload() == S_OK);

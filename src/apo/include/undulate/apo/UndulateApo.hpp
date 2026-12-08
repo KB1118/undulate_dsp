@@ -35,7 +35,7 @@ class UndulateApo final
       public IAudioProcessingObjectConfiguration,
       public IAudioSystemEffects2 {
 public:
-    UndulateApo();
+    explicit UndulateApo(IUnknown* pUnkOuter = nullptr);
     ~UndulateApo();
 
     UndulateApo(const UndulateApo&) = delete;
@@ -44,7 +44,12 @@ public:
     static HRESULT fillRegistrationProperties(APO_REG_PROPERTIES* props) noexcept;
     static void traceLog(const char* fmt, ...);
 
-    // IUnknown
+    // Non-delegating IUnknown for COM aggregation (used by ClassFactory::CreateInstance)
+    HRESULT STDMETHODCALLTYPE nonDelegatingQueryInterface(REFIID riid, void** ppvObject);
+    ULONG STDMETHODCALLTYPE nonDelegatingAddRef();
+    ULONG STDMETHODCALLTYPE nonDelegatingRelease();
+
+    // IUnknown (delegates to pUnkOuter_ when aggregated)
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
     ULONG STDMETHODCALLTYPE AddRef() override;
     ULONG STDMETHODCALLTYPE Release() override;
@@ -88,11 +93,29 @@ public:
         HANDLE Event) override;
 
 private:
+    class InnerUnknown final : public IUnknown {
+    public:
+        explicit InnerUnknown(UndulateApo* owner) noexcept : owner_(owner) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+            return owner_->nonDelegatingQueryInterface(riid, ppvObject);
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override {
+            return owner_->nonDelegatingAddRef();
+        }
+        ULONG STDMETHODCALLTYPE Release() override {
+            return owner_->nonDelegatingRelease();
+        }
+    private:
+        UndulateApo* owner_;
+    };
+
     HRESULT negotiateFormat(
         IAudioMediaType* pOppositeFormat,
         IAudioMediaType* pRequestedFormat,
         IAudioMediaType** ppSupportedFormat) const;
 
+    InnerUnknown innerUnknown_{this};
+    IUnknown* pUnkOuter_ = nullptr;
     std::atomic<ULONG> refCount_{1};
     bool initialized_ = false;
     bool locked_ = false;
