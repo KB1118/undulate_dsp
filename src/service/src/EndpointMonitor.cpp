@@ -1,0 +1,334 @@
+#include "undulate/service/EndpointMonitor.hpp"
+#include "undulate/service/EndpointRegistryHook.hpp"
+
+#include <functiondiscoverykeys_devpkey.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace undulate::service {
+
+namespace {
+
+std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return {};
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::wstring queryDeviceFriendlyName(IMMDevice* device) {
+    if (device == nullptr) return L"Unknown Device";
+    IPropertyStore* props = nullptr;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &props)) || props == nullptr) {
+        return L"Audio Device";
+    }
+    PROPVARIANT varName;
+    PropVariantInit(&varName);
+    std::wstring name = L"Audio Device";
+    if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.vt == VT_LPWSTR && varName.pwszVal != nullptr) {
+        name = varName.pwszVal;
+    }
+    PropVariantClear(&varName);
+    props->Release();
+    return name;
+}
+
+} // namespace
+
+EndpointMonitor::EndpointMonitor(bool autoHookEndpoints)
+    : autoHookEndpoints_(autoHookEndpoints) {}
+
+EndpointMonitor::~EndpointMonitor() {
+    stop();
+}
+
+bool EndpointMonitor::start() {
+    if (started_) return true;
+
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hrCo)) {
+        comInitialized_ = true;
+    }
+
+    sharedMem_.openOrCreate(nullptr, true);
+
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator_)))) {
+        return false;
+    }
+
+    enumerator_->RegisterEndpointNotificationCallback(this);
+    if (autoHookEndpoints_) {
+        rescanAndHookIfNeeded();
+    }
+    bindDefaultEndpoint();
+    started_ = true;
+    return true;
+}
+
+void EndpointMonitor::stop() {
+    if (!started_) return;
+    started_ = false;
+
+    unbindVolumeCallback();
+    if (enumerator_ != nullptr) {
+        enumerator_->UnregisterEndpointNotificationCallback(this);
+        enumerator_->Release();
+        enumerator_ = nullptr;
+    }
+    sharedMem_.close();
+    if (comInitialized_) {
+        CoUninitialize();
+        comInitialized_ = false;
+    }
+}
+
+void EndpointMonitor::unbindVolumeCallback() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (endpointVolume_ != nullptr) {
+        endpointVolume_->UnregisterControlChangeNotify(this);
+        endpointVolume_->Release();
+        endpointVolume_ = nullptr;
+    }
+    if (defaultDevice_ != nullptr) {
+        defaultDevice_->Release();
+        defaultDevice_ = nullptr;
+    }
+}
+
+void EndpointMonitor::bindDefaultEndpoint() {
+    unbindVolumeCallback();
+
+    std::wstring id;
+    std::wstring name = L"No Output Device";
+    float volDb = 0.0f;
+    float volScalar = 1.0f;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (enumerator_ != nullptr &&
+            SUCCEEDED(enumerator_->GetDefaultAudioEndpoint(eRender, eConsole, &defaultDevice_)) &&
+            defaultDevice_ != nullptr) {
+            LPWSTR rawId = nullptr;
+            if (SUCCEEDED(defaultDevice_->GetId(&rawId)) && rawId != nullptr) {
+                id = rawId;
+                CoTaskMemFree(rawId);
+            }
+            name = queryDeviceFriendlyName(defaultDevice_);
+
+            if (SUCCEEDED(defaultDevice_->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                                   reinterpret_cast<void**>(&endpointVolume_))) &&
+                endpointVolume_ != nullptr) {
+                endpointVolume_->GetMasterVolumeLevel(&volDb);
+                endpointVolume_->GetMasterVolumeLevelScalar(&volScalar);
+                endpointVolume_->RegisterControlChangeNotify(this);
+            }
+        }
+        currentDeviceId_ = id;
+        currentDeviceName_ = name;
+        currentVolumeDb_ = volDb;
+        currentVolumeScalar_ = volScalar;
+    }
+
+    publishStateToSharedMemory(id, name, volDb, volScalar);
+}
+
+void EndpointMonitor::publishStateToSharedMemory(
+    const std::wstring& id, const std::wstring& name, float volDb, float volScalar) {
+    if (!sharedMem_.isOpen()) return;
+
+    undulate::ipc::SharedRuntimeInfo info{};
+    const std::string idUtf8 = wideToUtf8(id);
+    const std::string nameUtf8 = wideToUtf8(name);
+    strncpy_s(info.activeEndpointId, idUtf8.c_str(), _TRUNCATE);
+    strncpy_s(info.activeEndpointName, nameUtf8.c_str(), _TRUNCATE);
+    info.windowsVolumeDb = volDb;
+    info.windowsVolumeScalar = volScalar;
+    info.attachedEndpointCount = hookedCount_;
+    info.serviceRunning = 1;
+    sharedMem_.writeRuntimeInfo(info);
+
+    // Keep EqualLoudness live Windows volume synchronized in SharedDspConfig
+    undulate::ipc::SharedDspConfig cfg{};
+    if (sharedMem_.readConfig(cfg)) {
+        // Map Windows volume scalar/dB cleanly (-60..0 dB)
+        const float mappedDb = (volScalar <= 0.001f) ? -60.0f : std::clamp(volDb, -60.0f, 0.0f);
+        if (std::abs(cfg.equalLoudnessVolumeDb - mappedDb) > 0.05f) {
+            cfg.equalLoudnessVolumeDb = mappedDb;
+            sharedMem_.writeConfig(cfg);
+        }
+    }
+}
+
+bool EndpointMonitor::rescanAndHookIfNeeded() {
+    bool anyModified = false;
+    const auto results = EndpointRegistryHook::attachAllRenderEndpoints(anyModified);
+    uint32_t count = 0;
+    for (const auto& r : results) {
+        if (r.alreadyHooked || r.modified) {
+            ++count;
+        }
+    }
+    hookedCount_ = count;
+    if (anyModified) {
+        EndpointRegistryHook::restartWindowsAudioService();
+    }
+    return anyModified;
+}
+
+std::vector<AudioEndpointInfo> EndpointMonitor::listActiveEndpoints() {
+    std::vector<AudioEndpointInfo> list;
+    const bool needCoInit = !comInitialized_;
+    HRESULT hrCo = E_FAIL;
+    if (needCoInit) {
+        hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    }
+
+    IMMDeviceEnumerator* enumPtr = enumerator_;
+    bool ownEnum = false;
+    if (enumPtr == nullptr) {
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                       __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumPtr)))) {
+            ownEnum = true;
+        }
+    }
+
+    if (enumPtr != nullptr) {
+        std::wstring defaultId;
+        IMMDevice* defDev = nullptr;
+        if (SUCCEEDED(enumPtr->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev != nullptr) {
+            LPWSTR rawId = nullptr;
+            if (SUCCEEDED(defDev->GetId(&rawId)) && rawId != nullptr) {
+                defaultId = rawId;
+                CoTaskMemFree(rawId);
+            }
+            defDev->Release();
+        }
+
+        IMMDeviceCollection* col = nullptr;
+        if (SUCCEEDED(enumPtr->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) && col != nullptr) {
+            UINT count = 0;
+            col->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (SUCCEEDED(col->Item(i, &dev)) && dev != nullptr) {
+                    AudioEndpointInfo info;
+                    LPWSTR rawId = nullptr;
+                    if (SUCCEEDED(dev->GetId(&rawId)) && rawId != nullptr) {
+                        info.id = rawId;
+                        info.guid = EndpointRegistryHook::extractEndpointGuid(info.id);
+                        info.isDefault = (info.id == defaultId);
+                        info.isHooked = EndpointRegistryHook::isEndpointHooked(info.guid);
+                        CoTaskMemFree(rawId);
+                    }
+                    info.friendlyName = queryDeviceFriendlyName(dev);
+
+                    IAudioEndpointVolume* vol = nullptr;
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**>(&vol)) ) && vol != nullptr) {
+                        vol->GetMasterVolumeLevel(&info.volumeDb);
+                        vol->GetMasterVolumeLevelScalar(&info.volumeScalar);
+                        vol->Release();
+                    }
+
+                    list.push_back(std::move(info));
+                    dev->Release();
+                }
+            }
+            col->Release();
+        }
+        if (ownEnum) {
+            enumPtr->Release();
+        }
+    }
+
+    if (needCoInit && SUCCEEDED(hrCo)) {
+        CoUninitialize();
+    }
+    return list;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::QueryInterface(REFIID riid, void** ppvObject) {
+    if (ppvObject == nullptr) return E_POINTER;
+    *ppvObject = nullptr;
+    if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+        *ppvObject = static_cast<IMMNotificationClient*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (IsEqualIID(riid, __uuidof(IAudioEndpointVolumeCallback))) {
+        *ppvObject = static_cast<IAudioEndpointVolumeCallback*>(this);
+        AddRef();
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE EndpointMonitor::AddRef() {
+    return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+ULONG STDMETHODCALLTYPE EndpointMonitor::Release() {
+    const ULONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (next == 0) {
+        delete this;
+    }
+    return next;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD dwNewState) {
+    if (autoHookEndpoints_ && dwNewState == DEVICE_STATE_ACTIVE) {
+        rescanAndHookIfNeeded();
+    }
+    bindDefaultEndpoint();
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) {
+    if (autoHookEndpoints_) {
+        rescanAndHookIfNeeded();
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) {
+    bindDefaultEndpoint();
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDefaultDeviceChanged(
+    EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) {
+    if (flow == eRender && role == eConsole) {
+        bindDefaultEndpoint();
+    }
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY /*key*/) {
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE EndpointMonitor::OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA pNotify) {
+    if (pNotify == nullptr) return S_OK;
+    std::wstring id;
+    std::wstring name;
+    float volDb = 0.0f;
+    float volScalar = pNotify->fMasterVolume;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (endpointVolume_ != nullptr) {
+            endpointVolume_->GetMasterVolumeLevel(&volDb);
+        }
+        currentVolumeDb_ = volDb;
+        currentVolumeScalar_ = volScalar;
+        id = currentDeviceId_;
+        name = currentDeviceName_;
+    }
+    publishStateToSharedMemory(id, name, volDb, volScalar);
+    return S_OK;
+}
+
+} // namespace undulate::service

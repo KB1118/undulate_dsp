@@ -1,0 +1,84 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+
+#include "undulate/ipc/SharedMemoryTransport.hpp"
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace undulate::service {
+
+struct AudioEndpointInfo {
+    std::wstring id;
+    std::wstring guid;
+    std::wstring friendlyName;
+    bool isDefault = false;
+    bool isHooked = false;
+    float volumeDb = 0.0f;
+    float volumeScalar = 1.0f;
+};
+
+// Monitors Windows render audio endpoints and master volume via WASAPI.
+// Updates SharedRuntimeInfo and EqualLoudness volume in SharedMemoryTransport,
+// and optionally auto-hooks newly connected endpoints when running elevated.
+class EndpointMonitor final
+    : public IMMNotificationClient,
+      public IAudioEndpointVolumeCallback {
+public:
+    explicit EndpointMonitor(bool autoHookEndpoints = false);
+    ~EndpointMonitor();
+
+    bool start();
+    void stop();
+
+    std::vector<AudioEndpointInfo> listActiveEndpoints();
+    bool rescanAndHookIfNeeded();
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    // IMMNotificationClient
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR pwstrDeviceId, DWORD dwNewState) override;
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR pwstrDeviceId) override;
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR pwstrDeviceId) override;
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR pwstrDefaultDeviceId) override;
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR pwstrDeviceId, const PROPERTYKEY key) override;
+
+    // IAudioEndpointVolumeCallback
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA pNotify) override;
+
+private:
+    void bindDefaultEndpoint();
+    void unbindVolumeCallback();
+    void publishStateToSharedMemory(const std::wstring& id, const std::wstring& name, float volDb, float volScalar);
+
+    std::atomic<ULONG> refCount_{1};
+    bool autoHookEndpoints_ = false;
+    bool comInitialized_ = false;
+    bool started_ = false;
+
+    std::mutex mutex_;
+    IMMDeviceEnumerator* enumerator_ = nullptr;
+    IMMDevice* defaultDevice_ = nullptr;
+    IAudioEndpointVolume* endpointVolume_ = nullptr;
+
+    std::wstring currentDeviceId_;
+    std::wstring currentDeviceName_;
+    float currentVolumeDb_ = 0.0f;
+    float currentVolumeScalar_ = 1.0f;
+    uint32_t hookedCount_ = 0;
+
+    undulate::ipc::SharedMemoryTransport sharedMem_;
+};
+
+} // namespace undulate::service
