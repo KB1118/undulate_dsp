@@ -36,11 +36,12 @@ A clean, system-wide audio equalizer and DSP suite for Windows 10/11 (x64), runn
 # Build all binaries, Web UI, and run unit + integration tests
 powershell -ExecutionPolicy Bypass -File scripts/build_and_test.ps1
 
-# Package self-contained distribution into dist\Undulate\
+# Package self-contained folder + single-file GUI installer (dist\UndulateSetup-x64.exe)
 powershell -ExecutionPolicy Bypass -File scripts/build_dist.ps1
 
-# Install system-wide (prompts UAC once, registers APO, hooks audio endpoints, starts service & tray)
-powershell -ExecutionPolicy Bypass -File scripts/install_undulate.ps1
+# Install system-wide via GUI installer (or silent PowerShell script)
+.\dist\UndulateSetup-x64.exe
+# or: powershell -ExecutionPolicy Bypass -File scripts/install_undulate.ps1
 
 # Verify system status
 powershell -ExecutionPolicy Bypass -File scripts/verify_system.ps1

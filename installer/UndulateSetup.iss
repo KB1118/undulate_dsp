@@ -32,6 +32,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "icacls.exe"; Parameters: """{app}"" /grant *S-1-5-19:(OI)(CI)(RX) /grant BUILTIN\Users:(OI)(CI)(RX) /grant *S-1-15-2-1:(OI)(CI)(RX) /T /Q"; Flags: runhidden
+Filename: "cmd.exe"; Parameters: "/c mkdir ""C:\ProgramData\Undulate"" 2>nul & icacls ""C:\ProgramData\Undulate"" /grant *S-1-5-19:(OI)(CI)(M) /grant ""NT SERVICE\Audiosrv"":(OI)(CI)(M) /grant BUILTIN\Users:(OI)(CI)(M) /Q"; Flags: runhidden
 Filename: "{app}\UndulateService.exe"; Parameters: "--hook-all"; Flags: runhidden waituntilterminated
 Filename: "{app}\UndulateService.exe"; Parameters: "--install-service"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch Undulate in system tray"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -40,3 +41,6 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch Undulate in system tray"
 Filename: "taskkill.exe"; Parameters: "/F /IM UndulateTray.exe"; Flags: runhidden; RunOnceId: "KillTray"
 Filename: "{app}\UndulateService.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstSvc"
 Filename: "{app}\UndulateService.exe"; Parameters: "--restore-all"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreFx"
+Filename: "net.exe"; Parameters: "stop Audiosrv /y"; Flags: runhidden waituntilterminated; RunOnceId: "StopAudio"
+Filename: "regsvr32.exe"; Parameters: "/u /s ""{app}\UndulateAPO.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregApo"
+Filename: "net.exe"; Parameters: "start Audiosrv"; Flags: runhidden waituntilterminated; RunOnceId: "StartAudio"
