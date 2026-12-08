@@ -25,3 +25,6 @@ tests/output/
 
 # Local reference screenshots
 android_references/
+
+# User-specific files
+squig link example.txt
