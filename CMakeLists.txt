@@ -70,6 +70,38 @@ if (WIN32)
         uuid
         advapi32
     )
+
+    add_library(undulate_tray_core STATIC
+        src/tray/src/AutoEqDatabase.cpp
+        src/tray/src/HttpWsServer.cpp
+        src/tray/src/Json.cpp
+        src/tray/src/ProfileManager.cpp
+        src/tray/src/TrayApp.cpp
+        src/service/src/EndpointMonitor.cpp
+        src/service/src/EndpointRegistryHook.cpp
+    )
+    target_include_directories(undulate_tray_core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/tray/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/service/include
+    )
+    target_link_libraries(undulate_tray_core PUBLIC
+        undulate_ipc
+        undulate_dsp
+        ws2_32
+        winhttp
+        bcrypt
+        shell32
+        user32
+        gdi32
+        ole32
+        uuid
+        advapi32
+    )
+
+    add_executable(UndulateTray WIN32
+        src/tray/src/main.cpp
+    )
+    target_link_libraries(UndulateTray PRIVATE undulate_tray_core)
 endif()
 
 enable_testing()
@@ -106,4 +138,14 @@ if (WIN32)
         advapi32
     )
     add_test(NAME UndulateApoTests COMMAND undulate_apo_tests)
+
+    add_executable(undulate_tray_tests
+        tests/dsp/TestMain.cpp
+        tests/tray/TestTrayBackend.cpp
+    )
+    target_include_directories(undulate_tray_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsp
+    )
+    target_link_libraries(undulate_tray_tests PRIVATE undulate_tray_core)
+    add_test(NAME UndulateTrayTests COMMAND undulate_tray_tests)
 endif()

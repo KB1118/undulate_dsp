@@ -4,9 +4,10 @@ $Root = Split-Path -Parent $PSScriptRoot
 $DspBuildDir = Join-Path $Root "build\dsp"
 $ApoBuildDir = Join-Path $Root "build\apo"
 $SvcBuildDir = Join-Path $Root "build\service"
+$TrayBuildDir = Join-Path $Root "build\tray"
 $TestBuildDir = Join-Path $Root "build\tests"
 
-New-Item -ItemType Directory -Force -Path $DspBuildDir, $ApoBuildDir, $SvcBuildDir, $TestBuildDir | Out-Null
+New-Item -ItemType Directory -Force -Path $DspBuildDir, $ApoBuildDir, $SvcBuildDir, $TrayBuildDir, $TestBuildDir | Out-Null
 
 $VcVars = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $VcVars)) {
@@ -57,9 +58,28 @@ $ApoTestSources = $DspSources + $IpcSources + @(
     "tests\apo\TestApoAndIpc.cpp"
 )
 
+$TrayCoreSources = $DspSources + $IpcSources + @(
+    "src\service\src\EndpointMonitor.cpp",
+    "src\service\src\EndpointRegistryHook.cpp",
+    "src\tray\src\AutoEqDatabase.cpp",
+    "src\tray\src\HttpWsServer.cpp",
+    "src\tray\src\Json.cpp",
+    "src\tray\src\ProfileManager.cpp"
+)
+
+$TrayAppSources = $TrayCoreSources + @(
+    "src\tray\src\TrayApp.cpp",
+    "src\tray\src\main.cpp"
+)
+
+$TrayTestSources = $TrayCoreSources + @(
+    "tests\dsp\TestMain.cpp",
+    "tests\tray\TestTrayBackend.cpp"
+)
+
 function Invoke-MsvcBuild($ObjDir, $ExtraFlags, $Sources, $Libs) {
     $SrcArgs = ($Sources | ForEach-Object { "`"$_`"" }) -join " "
-    $Cmd = "call `"$VcVars`" >nul && cl.exe /nologo /MP /std:c++20 /EHsc /O2 /W4 /WX- /D_UNICODE /DUNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I`"src\dsp\include`" /I`"src\ipc\include`" /I`"src\apo\include`" /I`"src\service\include`" /I`"tests\dsp`" /Fo`"$ObjDir\\`" $ExtraFlags $SrcArgs /link $Libs"
+    $Cmd = "call `"$VcVars`" >nul && cl.exe /nologo /MP /std:c++20 /EHsc /O2 /W4 /WX- /D_UNICODE /DUNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I`"src\dsp\include`" /I`"src\ipc\include`" /I`"src\apo\include`" /I`"src\service\include`" /I`"src\tray\include`" /I`"tests\dsp`" /Fo`"$ObjDir\\`" $ExtraFlags $SrcArgs /link $Libs"
     cmd.exe /c $Cmd
     if ($LASTEXITCODE -ne 0) {
         throw "MSVC build failed in $ObjDir (exit code $LASTEXITCODE)"
@@ -77,8 +97,14 @@ try {
     Write-Host "3/4 Building UndulateService.exe..."
     Invoke-MsvcBuild "build\service" "/Fe`"build\service\UndulateService.exe`"" $ServiceSources "ole32.lib uuid.lib advapi32.lib"
 
-    Write-Host "4/4 Building Undulate APO & IPC integration tests..."
+    Write-Host "4/6 Building UndulateTray.exe..."
+    Invoke-MsvcBuild "build\tray" "/Fe`"build\tray\UndulateTray.exe`"" $TrayAppSources "/SUBSYSTEM:WINDOWS ws2_32.lib winhttp.lib bcrypt.lib shell32.lib user32.lib gdi32.lib ole32.lib uuid.lib advapi32.lib"
+
+    Write-Host "5/6 Building Undulate APO & IPC integration tests..."
     Invoke-MsvcBuild "build\tests" "/Fe`"build\tests\undulate_apo_tests.exe`"" $ApoTestSources "ole32.lib uuid.lib advapi32.lib"
+
+    Write-Host "6/6 Building Undulate Tray backend tests..."
+    Invoke-MsvcBuild "build\tests" "/Fe`"build\tests\undulate_tray_tests.exe`"" $TrayTestSources "ws2_32.lib winhttp.lib bcrypt.lib ole32.lib uuid.lib advapi32.lib"
 
     Write-Host "`nRunning DSP unit tests..."
     & (Join-Path $Root "build\dsp\undulate_dsp_tests.exe")
@@ -87,6 +113,10 @@ try {
     Write-Host "`nRunning APO, SharedMemory, and WASAPI integration tests..."
     & (Join-Path $Root "build\tests\undulate_apo_tests.exe")
     if ($LASTEXITCODE -ne 0) { throw "APO integration tests failed" }
+
+    Write-Host "`nRunning Tray, ProfileManager, AutoEqDB, and HTTP API tests..."
+    & (Join-Path $Root "build\tests\undulate_tray_tests.exe")
+    if ($LASTEXITCODE -ne 0) { throw "Tray backend tests failed" }
 
     Write-Host "`nChecking UndulateService.exe --list-endpoints..."
     & (Join-Path $Root "build\service\UndulateService.exe") --list-endpoints
