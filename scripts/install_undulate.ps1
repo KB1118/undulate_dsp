@@ -58,6 +58,10 @@ Copy-Item (Join-Path $SourceDir "web\*") (Join-Path $InstallDir "web") -Recurse 
 Write-Host "Granting audiodg.exe (LOCAL SERVICE / Audiosrv) read & execute permissions..."
 & icacls.exe $InstallDir /grant "*S-1-5-19:(OI)(CI)(RX)" /grant "BUILTIN\Users:(OI)(CI)(RX)" /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /Q | Out-Null
 
+$LogDir = "C:\ProgramData\Undulate"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+& icacls.exe $LogDir /grant "*S-1-5-19:(OI)(CI)(M)" /grant "NT SERVICE\Audiosrv:(OI)(CI)(M)" /grant "BUILTIN\Users:(OI)(CI)(M)" /Q | Out-Null
+
 $ApoDll = Join-Path $InstallDir "UndulateAPO.dll"
 $SvcExe = Join-Path $InstallDir "UndulateService.exe"
 $TrayExe = Join-Path $InstallDir "UndulateTray.exe"

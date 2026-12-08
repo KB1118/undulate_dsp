@@ -5,11 +5,67 @@
 #include <ksmedia.h>
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace undulate::apo {
 
 std::atomic<long> g_moduleObjectCount{0};
+
+void UndulateApo::traceLog(const char* fmt, ...) {
+    static std::mutex logMutex;
+    std::lock_guard<std::mutex> lock(logMutex);
+
+    CreateDirectoryW(L"C:\\ProgramData\\Undulate", nullptr);
+    HANDLE hFile = CreateFileW(
+        L"C:\\ProgramData\\Undulate\\apo.log",
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        wchar_t tempDir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+            std::wstring p = std::wstring(tempDir) + L"UndulateAPO.log";
+            hFile = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+    }
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(hFile, &sz) && sz.QuadPart > 65536) {
+        CloseHandle(hFile);
+        return;
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[512]{};
+    const int prefixLen = std::snprintf(
+        line, sizeof(line), "[%02u:%02u:%02u.%03u pid=%lu tid=%lu] ",
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        GetCurrentProcessId(), GetCurrentThreadId());
+
+    va_list args;
+    va_start(args, fmt);
+    const int bodyLen = std::vsnprintf(
+        line + std::max(0, prefixLen),
+        sizeof(line) - static_cast<size_t>(std::max(0, prefixLen)) - 2,
+        fmt, args);
+    va_end(args);
+
+    const int total = std::max(0, prefixLen) + std::max(0, bodyLen);
+    line[total] = '\r';
+    line[total + 1] = '\n';
+    DWORD written = 0;
+    WriteFile(hFile, line, static_cast<DWORD>(total + 2), &written, nullptr);
+    CloseHandle(hFile);
+}
 
 namespace {
 
@@ -40,7 +96,8 @@ UndulateApo::UndulateApo() {
     g_moduleObjectCount.fetch_add(1, std::memory_order_relaxed);
     stagingConfig_.autoEq.curve.reserve(undulate::ipc::kMaxSharedCurvePoints);
     undulate::ipc::initializeDefaultSharedConfig(sharedCfg_);
-    sharedMem_.openOrCreate(nullptr, true);
+    const bool shmOk = sharedMem_.openOrCreate(nullptr, true);
+    traceLog("Ctor shmOk=%d mapping=%ls", shmOk ? 1 : 0, sharedMem_.activeMappingName().c_str());
 }
 
 UndulateApo::~UndulateApo() {
@@ -92,6 +149,9 @@ HRESULT STDMETHODCALLTYPE UndulateApo::QueryInterface(REFIID riid, void** ppvObj
                IsEqualIID(riid, __uuidof(IAudioSystemEffects2))) {
         *ppvObject = static_cast<IAudioSystemEffects2*>(this);
     } else {
+        wchar_t iidBuf[64]{};
+        StringFromGUID2(riid, iidBuf, 64);
+        traceLog("QI E_NOINTERFACE %ls", iidBuf);
         return E_NOINTERFACE;
     }
 
@@ -152,10 +212,14 @@ HRESULT STDMETHODCALLTYPE UndulateApo::Initialize(UINT32 cbDataSize, BYTE* pbyDa
 
     if (pbyData != nullptr) {
         if (cbDataSize < sizeof(APOInitBaseStruct)) {
+            traceLog("Initialize E_INVALIDARG cb=%u", cbDataSize);
             return E_INVALIDARG;
         }
         const auto* base = reinterpret_cast<const APOInitBaseStruct*>(pbyData);
         if (!IsEqualCLSID(base->clsid, CLSID_UndulateAPO)) {
+            wchar_t gotClsid[64]{};
+            StringFromGUID2(base->clsid, gotClsid, 64);
+            traceLog("Initialize CLSID mismatch cb=%u got=%ls", cbDataSize, gotClsid);
             return APOERR_INVALID_APO_CLSID;
         }
     }
@@ -163,6 +227,7 @@ HRESULT STDMETHODCALLTYPE UndulateApo::Initialize(UINT32 cbDataSize, BYTE* pbyDa
     if (!sharedMem_.isOpen()) {
         sharedMem_.openOrCreate(nullptr, true);
     }
+    traceLog("Initialize OK cb=%u mapping=%ls", cbDataSize, sharedMem_.activeMappingName().c_str());
     initialized_ = true;
     return S_OK;
 }
@@ -207,6 +272,7 @@ HRESULT UndulateApo::negotiateFormat(
     if (matchesTarget) {
         *ppSupportedFormat = pRequestedFormat;
         pRequestedFormat->AddRef();
+        traceLog("negotiateFormat S_OK ch=%u rate=%.0f", req.dwSamplesPerFrame, req.fFramesPerSecond);
         return S_OK;
     }
 
@@ -220,8 +286,10 @@ HRESULT UndulateApo::negotiateFormat(
 
     hr = AudioMediaTypeImpl::create(proposed, ppSupportedFormat);
     if (FAILED(hr)) {
+        traceLog("negotiateFormat FAILED create");
         return APOERR_FORMAT_NOT_SUPPORTED;
     }
+    traceLog("negotiateFormat S_FALSE proposed ch=%u rate=%.0f (req bits=%u)", targetChannels, targetRate, req.dwValidBitsPerSample);
     return S_FALSE;
 }
 
@@ -292,6 +360,8 @@ HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
     }
 
     locked_ = true;
+    loggedFirstProcess_ = false;
+    traceLog("LockForProcess OK ch=%u rate=%.0f maxFrames=%u", numChannels_, sampleRate_, maxFrameCount_);
     return S_OK;
 }
 
@@ -322,6 +392,14 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
     if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
         undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
         engine_.setConfig(stagingConfig_);
+        traceLog("APOProcess config updated seq=%llu master=%u autoEq=%u geq=%u",
+                 static_cast<unsigned long long>(lastConfigSeq_),
+                 sharedCfg_.masterEnabled, sharedCfg_.autoEqEnabled, sharedCfg_.graphicEqEnabled);
+    }
+
+    if (!loggedFirstProcess_) {
+        loggedFirstProcess_ = true;
+        traceLog("APOProcess first frameCount=%u flags=%u", frameCount, static_cast<unsigned>(inConn->u32BufferFlags));
     }
 
     auto* inBuf = reinterpret_cast<float*>(inConn->pBuffer);

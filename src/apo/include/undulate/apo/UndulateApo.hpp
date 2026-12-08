@@ -42,6 +42,7 @@ public:
     UndulateApo& operator=(const UndulateApo&) = delete;
 
     static HRESULT fillRegistrationProperties(APO_REG_PROPERTIES* props) noexcept;
+    static void traceLog(const char* fmt, ...);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -105,6 +106,7 @@ private:
     undulate::ipc::SharedDspConfig sharedCfg_{};
     uint64_t lastConfigSeq_ = 0;
     uint64_t totalProcessedFrames_ = 0;
+    bool loggedFirstProcess_ = false;
 };
 
 } // namespace undulate::apo

@@ -21,3 +21,11 @@ if (Test-Path $SvcExe) {
     Write-Host "`n6. Endpoint Status:"
     & $SvcExe --list-endpoints
 }
+
+$apoLog = "C:\ProgramData\Undulate\apo.log"
+if (Test-Path $apoLog) {
+    Write-Host "`n7. Recent APO Trace (C:\ProgramData\Undulate\apo.log):"
+    Get-Content $apoLog -Tail 12
+} else {
+    Write-Host "`n7. APO Trace: (no log yet - play audio to trigger audiodg)"
+}

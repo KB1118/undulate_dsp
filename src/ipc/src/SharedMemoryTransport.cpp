@@ -4,35 +4,68 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 #include <cstring>
+#include <vector>
 
 namespace undulate::ipc {
 
 namespace {
 
 HANDLE createSharedMappingWithDacl(const wchar_t* name, DWORD size, bool& createdNew) {
-    // Allow SYSTEM (SY), Local Service (LS), NT SERVICE\Audiosrv, and Authenticated Users (AU)
-    // full access so Tray, Service, and APO DLL inside audiodg.exe communicate cleanly across sessions.
-    PSECURITY_DESCRIPTOR pSd = nullptr;
+    // Allow SYSTEM (SY), Local Service (LS), Authenticated Users (AU), Everyone (WD),
+    // ALL APPLICATION PACKAGES (AC), and NT SERVICE\Audiosrv so Tray, Service,
+    // and audiodg.exe (Session 0 restricted service token) share the mapping seamlessly.
+    PSECURITY_DESCRIPTOR pBaseSd = nullptr;
+    PACL pFinalAcl = nullptr;
+    SECURITY_DESCRIPTOR finalSd{};
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
 
     const BOOL sddlOk = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;S-1-5-80-3139157870-2983391045-3678747466-658725711-975953008)(A;;GA;;;AU)",
+        L"D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;AU)(A;;GA;;;WD)(A;;GA;;;AC)",
         SDDL_REVISION_1,
-        &pSd,
+        &pBaseSd,
         nullptr);
-    if (sddlOk) {
-        sa.lpSecurityDescriptor = pSd;
+
+    if (sddlOk && pBaseSd != nullptr) {
+        BOOL daclPresent = FALSE;
+        BOOL daclDefaulted = FALSE;
+        PACL pBaseDacl = nullptr;
+        if (GetSecurityDescriptorDacl(pBaseSd, &daclPresent, &pBaseDacl, &daclDefaulted) && daclPresent) {
+            BYTE sidBuf[SECURITY_MAX_SID_SIZE]{};
+            DWORD sidSize = sizeof(sidBuf);
+            wchar_t domainBuf[128]{};
+            DWORD domainSize = 128;
+            SID_NAME_USE snu{};
+            if (LookupAccountNameW(nullptr, L"NT SERVICE\\Audiosrv", sidBuf, &sidSize,
+                                   domainBuf, &domainSize, &snu)) {
+                EXPLICIT_ACCESSW ea{};
+                ea.grfAccessPermissions = GENERIC_ALL;
+                ea.grfAccessMode = GRANT_ACCESS;
+                ea.grfInheritance = NO_INHERITANCE;
+                ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sidBuf);
+                SetEntriesInAclW(1, &ea, pBaseDacl, &pFinalAcl);
+            }
+            if (InitializeSecurityDescriptor(&finalSd, SECURITY_DESCRIPTOR_REVISION)) {
+                SetSecurityDescriptorDacl(&finalSd, TRUE, pFinalAcl ? pFinalAcl : pBaseDacl, FALSE);
+                sa.lpSecurityDescriptor = &finalSd;
+            }
+        }
+        if (sa.lpSecurityDescriptor == nullptr) {
+            sa.lpSecurityDescriptor = pBaseSd;
+        }
     }
 
     SetLastError(0);
     HANDLE hMap = CreateFileMappingW(
         INVALID_HANDLE_VALUE,
-        sddlOk ? &sa : nullptr,
+        sa.lpSecurityDescriptor ? &sa : nullptr,
         PAGE_READWRITE,
         0,
         size,
@@ -40,8 +73,11 @@ HANDLE createSharedMappingWithDacl(const wchar_t* name, DWORD size, bool& create
     const DWORD err = GetLastError();
     createdNew = (hMap != nullptr && err != ERROR_ALREADY_EXISTS);
 
-    if (pSd != nullptr) {
-        LocalFree(pSd);
+    if (pFinalAcl != nullptr) {
+        LocalFree(pFinalAcl);
+    }
+    if (pBaseSd != nullptr) {
+        LocalFree(pBaseSd);
     }
     return hMap;
 }

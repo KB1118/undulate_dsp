@@ -141,6 +141,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
+    undulate::apo::UndulateApo::traceLog("DllGetClassObject called");
     auto* factory = new (std::nothrow) UndulateClassFactory();
     if (factory == nullptr) return E_OUTOFMEMORY;
 
