@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { M3Switch } from './components/Controls';
+import { FrequencyGraph } from './components/FrequencyGraph';
 import {
-  IconArrowBack,
   IconAutoEq,
   IconBalance,
   IconBassTuner,
-  IconChevronRight,
   IconEqualLoudness,
   IconGraphicEq,
   IconHelp,
@@ -55,10 +54,22 @@ function resetPatchForModule(id: ModuleId, current: DspConfig): Partial<DspConfi
   }
 }
 
+const MODULE_LABELS: Record<ModuleId, string> = {
+  autoEq: 'AutoEq',
+  graphicEq: 'Graphic equalizer',
+  equalLoudness: 'Equal loudness',
+  bassTuner: 'Bass tuner',
+  virtualizer: 'Virtualizer',
+  reverberation: 'Reverberation',
+  inputGain: 'Input gain',
+  limiter: 'Limiter',
+  channelBalance: 'Channel balance'
+};
+
 export const App: React.FC = () => {
   const [state, setState] = useState<AppState | null>(null);
   const [curve, setCurve] = useState<CurvePreview | null>(null);
-  const [activeModule, setActiveModule] = useState<ModuleId | null>(null);
+  const [selectedModule, setSelectedModule] = useState<ModuleId>('autoEq');
   const [showSettings, setShowSettings] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -157,20 +168,16 @@ export const App: React.FC = () => {
 
   if (!state) {
     return (
-      <div className="app-viewport">
-        <div className="app-shell" style={{ justifyContent: 'center', alignItems: 'center', padding: 24 }}>
-          <div style={{ fontSize: 15, color: 'var(--md-on-surface-variant)' }}>
-            {error ? `Failed to connect to Undulate: ${error}` : 'Connecting to Undulate...'}
-          </div>
-        </div>
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: 'var(--md-on-surface-variant)' }}>
+        {error ? `Failed to connect to Undulate: ${error}` : 'Connecting to Undulate...'}
       </div>
     );
   }
 
-  const { config, device, settings } = state;
-  const activeProfile = profilesSummaryName(state);
+  const { config, device, settings, telemetry } = state;
+  const activeProfileName = state.profiles.find((p) => p.id === device.activeProfileId)?.name ?? '';
 
-  const renderCard = (
+  const renderRailItem = (
     id: ModuleId,
     title: string,
     subtitle: string,
@@ -178,75 +185,194 @@ export const App: React.FC = () => {
     icon: React.ReactNode,
     onToggle: (next: boolean) => void
   ) => (
-    <div key={id} className={`module-card ${enabled ? 'enabled' : ''}`}>
-      <button className="module-card-main" onClick={() => setActiveModule(id)}>
-        <div className="module-icon">{icon}</div>
-        <div className="module-text">
-          <div className="module-title">{title}</div>
-          <div className="module-subtitle">{subtitle}</div>
+    <div key={id} className={`rail-item ${enabled ? 'enabled' : ''} ${selectedModule === id ? 'selected' : ''}`}>
+      <button className="rail-item-main" onClick={() => setSelectedModule(id)}>
+        <div className="rail-icon">{icon}</div>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="rail-item-title">{title}</div>
+          <div className="rail-item-sub">{subtitle}</div>
         </div>
-        <span className="module-chevron">
-          <IconChevronRight />
-        </span>
       </button>
-      <div className="module-divider" />
       <M3Switch checked={enabled} label={`Toggle ${title}`} onChange={onToggle} />
     </div>
   );
 
   return (
-    <div className="app-viewport">
-      <div className="app-shell">
-        <header className="top-bar">
-          <div className="top-bar-left">
-            {activeModule && (
-              <button className="icon-btn" onClick={() => setActiveModule(null)} aria-label="Back">
-                <IconArrowBack />
-              </button>
-            )}
-            <h1 className="top-bar-title">Undulate</h1>
+    <div className="workspace-shell">
+      <aside className="nav-rail">
+        <div className="rail-header">
+          <div className="brand-group">
+            <div className="brand-mark">
+              <IconAutoEq size={20} />
+            </div>
+            <span className="brand-title">Undulate</span>
           </div>
-          <div className="top-bar-actions">
-            {activeModule ? (
-              <button
-                className="icon-btn"
-                title="Reset module to defaults"
-                onClick={() => applyConfigPatch(resetPatchForModule(activeModule, config))}
-              >
-                <IconReset />
-              </button>
-            ) : (
-              <button
-                className="icon-btn"
-                title={settings.themeMode === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
-                onClick={() =>
-                  void handleUpdateSettings({
-                    themeMode: settings.themeMode === 'dark' ? 'light' : 'dark'
-                  })
-                }
-              >
-                {settings.themeMode === 'dark' ? <IconSun /> : <IconMoon />}
-              </button>
-            )}
+          <div className="rail-controls-row">
+            <button
+              className="icon-btn"
+              title={settings.themeMode === 'dark' ? 'Switch to Light mode' : 'Switch to Dark mode'}
+              onClick={() =>
+                void handleUpdateSettings({
+                  themeMode: settings.themeMode === 'dark' ? 'light' : 'dark'
+                })
+              }
+            >
+              {settings.themeMode === 'dark' ? <IconSun /> : <IconMoon />}
+            </button>
           </div>
-        </header>
-
-        <div className="device-strip">
-          <div className="device-info">
-            <span className={`device-dot ${config.masterEnabled ? 'active' : ''}`} />
-            <span className="device-name">{device.name}</span>
-          </div>
-          <span className="device-meta">
-            {config.masterEnabled ? 'Active' : 'Bypassed'} · {device.windowsVolumeDb.toFixed(0)} dB
-          </span>
         </div>
 
-        <main className="scroll-content">
-          {error && <div className="banner-error" style={{ marginBottom: 12 }}>{error}</div>}
+        <div className="master-card">
+          <div className="master-row">
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>Audio Engine</div>
+              <div style={{ fontSize: 11.5, color: 'var(--md-on-surface-variant)' }}>
+                {telemetry.apoActive ? 'APO active' : config.masterEnabled ? 'Ready (awaiting stream)' : 'Bypassed'}
+              </div>
+            </div>
+            <button
+              className={`power-pill ${config.masterEnabled ? 'active' : ''}`}
+              onClick={() => applyConfigPatch({ masterEnabled: !config.masterEnabled })}
+            >
+              <IconPower size={16} />
+              {config.masterEnabled ? 'On' : 'Off'}
+            </button>
+          </div>
 
-          {activeModule ? (
+          <div className="device-badge">
+            <span className={`device-dot ${config.masterEnabled ? 'active' : ''}`} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="device-name">{device.name}</div>
+              <div className="device-meta">
+                Volume {device.windowsVolumeDb.toFixed(0)} dB · {telemetry.sampleRate} Hz
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="rail-scroll">
+          <div className="section-label">Equalization</div>
+          <div className="rail-nav-list">
+            {renderRailItem(
+              'autoEq',
+              'AutoEq',
+              activeProfileName || 'No model selected',
+              config.autoEq.enabled,
+              <IconAutoEq size={18} />,
+              (enabled) => applyConfigPatch({ autoEq: { ...config.autoEq, enabled } })
+            )}
+            {renderRailItem(
+              'graphicEq',
+              'Graphic equalizer',
+              BUILTIN_GEQ_PRESETS.find((p) => p.id === config.graphicEq.preset)?.label ?? 'Custom',
+              config.graphicEq.enabled,
+              <IconGraphicEq size={18} />,
+              (enabled) => applyConfigPatch({ graphicEq: { ...config.graphicEq, enabled } })
+            )}
+            {renderRailItem(
+              'equalLoudness',
+              'Equal loudness',
+              `Threshold ${config.equalLoudness.volumeThresholdDb.toFixed(0)} dB`,
+              config.equalLoudness.enabled,
+              <IconEqualLoudness size={18} />,
+              (enabled) => applyConfigPatch({ equalLoudness: { ...config.equalLoudness, enabled } })
+            )}
+          </div>
+
+          <div className="section-label">Effects</div>
+          <div className="rail-nav-list">
+            {renderRailItem(
+              'bassTuner',
+              'Bass tuner',
+              `${config.bassTuner.cutoffHz.toFixed(0)} Hz · ${config.bassTuner.postGainDb >= 0 ? '+' : ''}${config.bassTuner.postGainDb.toFixed(1)} dB`,
+              config.bassTuner.enabled,
+              <IconBassTuner size={18} />,
+              (enabled) => applyConfigPatch({ bassTuner: { ...config.bassTuner, enabled } })
+            )}
+            {renderRailItem(
+              'virtualizer',
+              'Virtualizer',
+              `Strength ${Math.round(config.virtualizer.strength * 100)}%`,
+              config.virtualizer.enabled,
+              <IconVirtualizer size={18} />,
+              (enabled) => applyConfigPatch({ virtualizer: { ...config.virtualizer, enabled } })
+            )}
+            {renderRailItem(
+              'reverberation',
+              'Reverberation',
+              REVERB_PRESETS.find((r) => r.id === config.reverberation.preset)?.label ?? 'Small room',
+              config.reverberation.enabled,
+              <IconReverb size={18} />,
+              (enabled) => applyConfigPatch({ reverberation: { ...config.reverberation, enabled } })
+            )}
+          </div>
+
+          <div className="section-label">Gain control</div>
+          <div className="rail-nav-list">
+            {renderRailItem(
+              'inputGain',
+              'Input gain',
+              config.inputGain.automatic
+                ? `Auto (${telemetry.computedAutoInputGainDb.toFixed(1)} dB)`
+                : `${config.inputGain.manualGainDb.toFixed(1)} dB`,
+              config.inputGain.enabled,
+              <IconInputGain size={18} />,
+              (enabled) => applyConfigPatch({ inputGain: { ...config.inputGain, enabled } })
+            )}
+            {renderRailItem(
+              'limiter',
+              'Limiter',
+              `${config.limiter.thresholdDb.toFixed(0)} dB · ${config.limiter.ratio.toFixed(1)}:1`,
+              config.limiter.enabled,
+              <IconLimiter size={18} />,
+              (enabled) => applyConfigPatch({ limiter: { ...config.limiter, enabled } })
+            )}
+            {renderRailItem(
+              'channelBalance',
+              'Channel balance',
+              `L ${config.channelBalance.leftGainDb.toFixed(1)} · R ${config.channelBalance.rightGainDb.toFixed(1)}`,
+              config.channelBalance.enabled,
+              <IconBalance size={18} />,
+              (enabled) => applyConfigPatch({ channelBalance: { ...config.channelBalance, enabled } })
+            )}
+          </div>
+        </div>
+
+        <div className="rail-footer">
+          <button className="m3-btn tonal" style={{ flex: 1 }} onClick={() => setShowSettings(true)}>
+            <IconSettings size={17} />
+            Settings
+          </button>
+          <button className="icon-btn" title="Help" onClick={() => setShowHelp(true)}>
+            <IconHelp size={20} />
+          </button>
+        </div>
+      </aside>
+
+      <section className="main-pane">
+        <header className="main-topbar">
+          <div>
+            <h1 className="main-heading">{MODULE_LABELS[selectedModule]}</h1>
+            <div className="main-subheading">
+              Profile for <strong>{device.name}</strong>
+              {activeProfileName ? ` · ${activeProfileName}` : ''}
+            </div>
+          </div>
+          <button
+            className="m3-btn tonal"
+            onClick={() => applyConfigPatch(resetPatchForModule(selectedModule, config))}
+          >
+            <IconReset size={16} />
+            Reset {MODULE_LABELS[selectedModule]}
+          </button>
+        </header>
+
+        <div className="main-scroll">
+          <div className="workspace-grid">
+            {error && <div className="banner-error">{error}</div>}
+
             <ModuleDetailView
-              moduleId={activeModule}
+              moduleId={selectedModule}
               state={state}
               curve={curve}
               onPatchConfig={applyConfigPatch}
@@ -255,129 +381,62 @@ export const App: React.FC = () => {
                 void refreshCurve();
               }}
             />
-          ) : (
-            <>
-              <div className="section-label" style={{ marginTop: 8 }}>Equalization</div>
-              <div className="card-stack">
-                {renderCard(
-                  'autoEq',
-                  'AutoEq',
-                  activeProfile || 'No model selected',
-                  config.autoEq.enabled,
-                  <IconAutoEq />,
-                  (enabled) => applyConfigPatch({ autoEq: { ...config.autoEq, enabled } })
-                )}
-                {renderCard(
-                  'graphicEq',
-                  'Graphic equalizer',
-                  BUILTIN_GEQ_PRESETS.find((p) => p.id === config.graphicEq.preset)?.label ?? 'Custom',
-                  config.graphicEq.enabled,
-                  <IconGraphicEq />,
-                  (enabled) => applyConfigPatch({ graphicEq: { ...config.graphicEq, enabled } })
-                )}
-                {renderCard(
-                  'equalLoudness',
-                  'Equal loudness',
-                  `Threshold ${config.equalLoudness.volumeThresholdDb.toFixed(0)} dB`,
-                  config.equalLoudness.enabled,
-                  <IconEqualLoudness />,
-                  (enabled) => applyConfigPatch({ equalLoudness: { ...config.equalLoudness, enabled } })
-                )}
+
+            <div className="m3-card">
+              <div className="m3-card-header">
+                <div>
+                  <div className="m3-card-title">Combined EQ Response</div>
+                  <div className="m3-card-subtitle">
+                    Net frequency shaping across AutoEq, Graphic Equalizer, and Equal Loudness
+                  </div>
+                </div>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--md-primary)' }}>
+                  Auto headroom: {telemetry.computedAutoInputGainDb.toFixed(1)} dB
+                </span>
               </div>
+              <FrequencyGraph
+                frequencies={curve?.frequencies ?? []}
+                valuesDb={curve?.combinedDb ?? []}
+                yMin={-20}
+                yMax={15}
+                yTicks={[15, 10, 5, 0, -5, -10, -15, -20]}
+                height={185}
+              />
+            </div>
 
-              <div className="section-label">Effects</div>
-              <div className="card-stack">
-                {renderCard(
-                  'bassTuner',
-                  'Bass tuner',
-                  `${config.bassTuner.cutoffHz.toFixed(0)} Hz · ${config.bassTuner.postGainDb >= 0 ? '+' : ''}${config.bassTuner.postGainDb.toFixed(1)} dB`,
-                  config.bassTuner.enabled,
-                  <IconBassTuner />,
-                  (enabled) => applyConfigPatch({ bassTuner: { ...config.bassTuner, enabled } })
-                )}
-                {renderCard(
-                  'virtualizer',
-                  'Virtualizer',
-                  `Strength ${Math.round(config.virtualizer.strength * 100)}%`,
-                  config.virtualizer.enabled,
-                  <IconVirtualizer />,
-                  (enabled) => applyConfigPatch({ virtualizer: { ...config.virtualizer, enabled } })
-                )}
-                {renderCard(
-                  'reverberation',
-                  'Reverberation',
-                  REVERB_PRESETS.find((r) => r.id === config.reverberation.preset)?.label ?? 'Small room',
-                  config.reverberation.enabled,
-                  <IconReverb />,
-                  (enabled) => applyConfigPatch({ reverberation: { ...config.reverberation, enabled } })
-                )}
+            <div className="telemetry-strip">
+              <div className="telemetry-pill">
+                <div className="telemetry-k">Sample rate</div>
+                <div className="telemetry-v">{telemetry.sampleRate} Hz</div>
               </div>
-
-              <div className="section-label">Gain control</div>
-              <div className="card-stack">
-                {renderCard(
-                  'inputGain',
-                  'Input gain',
-                  config.inputGain.automatic
-                    ? `Auto (${state.telemetry.computedAutoInputGainDb.toFixed(1)} dB)`
-                    : `${config.inputGain.manualGainDb.toFixed(1)} dB`,
-                  config.inputGain.enabled,
-                  <IconInputGain />,
-                  (enabled) => applyConfigPatch({ inputGain: { ...config.inputGain, enabled } })
-                )}
-                {renderCard(
-                  'limiter',
-                  'Limiter',
-                  `Threshold ${config.limiter.thresholdDb.toFixed(0)} dB · ${config.limiter.ratio.toFixed(1)}:1`,
-                  config.limiter.enabled,
-                  <IconLimiter />,
-                  (enabled) => applyConfigPatch({ limiter: { ...config.limiter, enabled } })
-                )}
-                {renderCard(
-                  'channelBalance',
-                  'Channel balance',
-                  `L ${config.channelBalance.leftGainDb.toFixed(1)} · R ${config.channelBalance.rightGainDb.toFixed(1)} dB`,
-                  config.channelBalance.enabled,
-                  <IconBalance />,
-                  (enabled) => applyConfigPatch({ channelBalance: { ...config.channelBalance, enabled } })
-                )}
+              <div className="telemetry-pill">
+                <div className="telemetry-k">Buffer size</div>
+                <div className="telemetry-v">{config.bufferSize} samples</div>
               </div>
-            </>
-          )}
-        </main>
+              <div className="telemetry-pill">
+                <div className="telemetry-k">Input / Output peak</div>
+                <div className="telemetry-v">
+                  {telemetry.inputPeakDb <= -119 ? '-∞' : telemetry.inputPeakDb.toFixed(1)} /{' '}
+                  {telemetry.outputPeakDb <= -119 ? '-∞' : telemetry.outputPeakDb.toFixed(1)} dB
+                </div>
+              </div>
+              <div className="telemetry-pill">
+                <div className="telemetry-k">Limiter reduction</div>
+                <div className="telemetry-v">{telemetry.limiterGainReductionDb.toFixed(1)} dB</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
-        <footer className="bottom-bar">
-          <button className="icon-btn" title="Settings" onClick={() => setShowSettings(true)}>
-            <IconSettings />
-          </button>
-
-          <button
-            className={`power-fab ${config.masterEnabled ? 'active' : ''}`}
-            title={config.masterEnabled ? 'Turn Undulate Off' : 'Turn Undulate On'}
-            onClick={() => applyConfigPatch({ masterEnabled: !config.masterEnabled })}
-          >
-            <IconPower />
-          </button>
-
-          <button className="icon-btn" title="Help" onClick={() => setShowHelp(true)}>
-            <IconHelp />
-          </button>
-        </footer>
-
-        {showSettings && (
-          <SettingsModal
-            state={state}
-            onClose={() => setShowSettings(false)}
-            onUpdateSettings={handleUpdateSettings}
-          />
-        )}
-        {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
-      </div>
+      {showSettings && (
+        <SettingsModal
+          state={state}
+          onClose={() => setShowSettings(false)}
+          onUpdateSettings={handleUpdateSettings}
+        />
+      )}
+      {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
     </div>
   );
 };
-
-function profilesSummaryName(state: AppState): string {
-  const found = state.profiles.find((p) => p.id === state.device.activeProfileId);
-  return found ? found.name : '';
-}
