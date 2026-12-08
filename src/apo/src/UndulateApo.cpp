@@ -1,4 +1,5 @@
 #include "undulate/apo/UndulateApo.hpp"
+#include "undulate/apo/AudioMediaTypeImpl.hpp"
 
 #include <ks.h>
 #include <ksmedia.h>
@@ -217,7 +218,7 @@ HRESULT UndulateApo::negotiateFormat(
     proposed.fFramesPerSecond = targetRate;
     proposed.dwChannelMask = targetMask;
 
-    hr = CreateAudioMediaTypeFromUncompressedAudioFormat(&proposed, ppSupportedFormat);
+    hr = AudioMediaTypeImpl::create(proposed, ppSupportedFormat);
     if (FAILED(hr)) {
         return APOERR_FORMAT_NOT_SUPPORTED;
     }

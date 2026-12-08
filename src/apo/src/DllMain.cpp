@@ -78,6 +78,48 @@ HRESULT setRegString(HKEY root, const wchar_t* subKey, const wchar_t* valueName,
     return HRESULT_FROM_WIN32(wr);
 }
 
+HRESULT setRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valueName, DWORD value) {
+    HKEY hKey = nullptr;
+    const LONG rc = RegCreateKeyExW(root, subKey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, nullptr);
+    if (rc != ERROR_SUCCESS) {
+        return HRESULT_FROM_WIN32(rc);
+    }
+    const LONG wr = RegSetValueExW(hKey, valueName, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(hKey);
+    return HRESULT_FROM_WIN32(wr);
+}
+
+HRESULT registerApoProperties(const APO_REG_PROPERTIES* props) {
+    wchar_t apoKey[192]{};
+    swprintf_s(apoKey, L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\%s",
+               undulate::ipc::kUndulateApoClsidStrW);
+
+    HRESULT hr = setRegString(HKEY_LOCAL_MACHINE, apoKey, L"FriendlyName", props->szFriendlyName);
+    if (FAILED(hr)) return hr;
+    hr = setRegString(HKEY_LOCAL_MACHINE, apoKey, L"Copyright", props->szCopyrightInfo);
+    if (FAILED(hr)) return hr;
+
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"Flags", static_cast<DWORD>(props->Flags));
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MajorVersion", props->u32MajorVersion);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MinorVersion", props->u32MinorVersion);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MinInputConnections", props->u32MinInputConnections);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MaxInputConnections", props->u32MaxInputConnections);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MinOutputConnections", props->u32MinOutputConnections);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MaxOutputConnections", props->u32MaxOutputConnections);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"MaxInstances", props->u32MaxInstances);
+    setRegDword(HKEY_LOCAL_MACHINE, apoKey, L"NumAPOInterfaces", props->u32NumAPOInterfaces);
+
+    for (UINT32 i = 0; i < props->u32NumAPOInterfaces; ++i) {
+        wchar_t valName[32]{};
+        wchar_t iidStr[64]{};
+        swprintf_s(valName, L"APOInterface%u", i);
+        if (StringFromGUID2(props->iidAPOInterfaceList[i], iidStr, 64) > 0) {
+            setRegString(HKEY_LOCAL_MACHINE, apoKey, valName, iidStr);
+        }
+    }
+    return S_OK;
+}
+
 } // namespace
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
@@ -131,13 +173,16 @@ STDAPI DllRegisterServer(void) {
     if (props == nullptr) return E_OUTOFMEMORY;
 
     undulate::apo::UndulateApo::fillRegistrationProperties(props);
-    hr = RegisterAPO(props);
+    hr = registerApoProperties(props);
     HeapFree(GetProcessHeap(), 0, props);
     return hr;
 }
 
 STDAPI DllUnregisterServer(void) {
-    UnregisterAPO(undulate::apo::CLSID_UndulateAPO);
+    wchar_t apoKey[192]{};
+    swprintf_s(apoKey, L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\%s",
+               undulate::ipc::kUndulateApoClsidStrW);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, apoKey);
 
     wchar_t clsidSubKey[128]{};
     swprintf_s(clsidSubKey, L"SOFTWARE\\Classes\\CLSID\\%s", undulate::ipc::kUndulateApoClsidStrW);

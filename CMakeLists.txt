@@ -30,6 +30,48 @@ else()
     target_compile_options(undulate_dsp PRIVATE -Wall -Wextra -O2)
 endif()
 
+if (WIN32)
+    target_compile_definitions(undulate_dsp PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_library(undulate_ipc STATIC
+        src/ipc/src/SharedMemoryTransport.cpp
+    )
+    target_include_directories(undulate_ipc PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ipc/include
+    )
+    target_link_libraries(undulate_ipc PUBLIC undulate_dsp advapi32)
+
+    add_library(UndulateAPO SHARED
+        src/apo/src/DllMain.cpp
+        src/apo/src/UndulateApo.cpp
+        src/apo/src/UndulateAPO.def
+    )
+    target_include_directories(UndulateAPO PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/apo/include
+    )
+    target_link_libraries(UndulateAPO PRIVATE
+        undulate_ipc
+        undulate_dsp
+        ole32
+        uuid
+        advapi32
+    )
+
+    add_executable(UndulateService
+        src/service/src/EndpointMonitor.cpp
+        src/service/src/EndpointRegistryHook.cpp
+        src/service/src/main.cpp
+    )
+    target_include_directories(UndulateService PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/service/include
+    )
+    target_link_libraries(UndulateService PRIVATE
+        undulate_ipc
+        ole32
+        uuid
+        advapi32
+    )
+endif()
+
 enable_testing()
 
 add_executable(undulate_dsp_tests
@@ -40,8 +82,28 @@ add_executable(undulate_dsp_tests
     tests/dsp/TestEffectsAndGain.cpp
     tests/dsp/TestDspEngine.cpp
 )
-
 target_link_libraries(undulate_dsp_tests PRIVATE undulate_dsp)
 target_include_directories(undulate_dsp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsp)
-
 add_test(NAME UndulateDspTests COMMAND undulate_dsp_tests)
+
+if (WIN32)
+    add_executable(undulate_apo_tests
+        tests/dsp/TestMain.cpp
+        tests/apo/TestApoAndIpc.cpp
+        src/service/src/EndpointMonitor.cpp
+        src/service/src/EndpointRegistryHook.cpp
+    )
+    target_include_directories(undulate_apo_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/apo/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/service/include
+    )
+    target_link_libraries(undulate_apo_tests PRIVATE
+        undulate_ipc
+        undulate_dsp
+        ole32
+        uuid
+        advapi32
+    )
+    add_test(NAME UndulateApoTests COMMAND undulate_apo_tests)
+endif()
