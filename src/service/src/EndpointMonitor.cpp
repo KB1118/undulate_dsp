@@ -90,15 +90,21 @@ void EndpointMonitor::stop() {
 }
 
 void EndpointMonitor::unbindVolumeCallback() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (endpointVolume_ != nullptr) {
-        endpointVolume_->UnregisterControlChangeNotify(this);
-        endpointVolume_->Release();
+    IAudioEndpointVolume* volToRelease = nullptr;
+    IMMDevice* devToRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        volToRelease = endpointVolume_;
         endpointVolume_ = nullptr;
-    }
-    if (defaultDevice_ != nullptr) {
-        defaultDevice_->Release();
+        devToRelease = defaultDevice_;
         defaultDevice_ = nullptr;
+    }
+    if (volToRelease != nullptr) {
+        volToRelease->UnregisterControlChangeNotify(this);
+        volToRelease->Release();
+    }
+    if (devToRelease != nullptr) {
+        devToRelease->Release();
     }
 }
 

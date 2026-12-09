@@ -84,7 +84,9 @@ void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent
                 HANDLE waits[2] = {stopEvent, ov.hEvent};
                 const DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 if (waitRes == WAIT_OBJECT_0) {
-                    CancelIo(pipe);
+                    CancelIoEx(pipe, &ov);
+                    DWORD dummyBytes = 0;
+                    GetOverlappedResult(pipe, &ov, &dummyBytes, TRUE);
                     CloseHandle(ov.hEvent);
                     CloseHandle(pipe);
                     break;

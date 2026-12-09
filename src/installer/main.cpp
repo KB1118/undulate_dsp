@@ -273,14 +273,21 @@ void performInstall(bool launchAtStartup, bool launchNow) {
     killProcessesByName(L"UndulateTray.exe");
     bool svcWasRunning = false;
     stopServiceAndWait(L"UndulateService", svcWasRunning);
+    if (isProcessRunning(L"UndulateService.exe")) {
+        uiLog(L"Terminating lingering UndulateService process...");
+        killProcessesByName(L"UndulateService.exe");
+    }
 
     bool audioWasRunning = false;
     std::error_code ec;
     if (std::filesystem::exists(apoDll, ec)) {
         uiLog(L"Temporarily stopping Windows Audio to release UndulateAPO.dll...");
         stopServiceAndWait(L"Audiosrv", audioWasRunning);
-        for (int i = 0; i < 20 && isProcessRunning(L"audiodg.exe"); ++i) {
+        for (int i = 0; i < 15 && isProcessRunning(L"audiodg.exe"); ++i) {
             Sleep(200);
+        }
+        if (isProcessRunning(L"audiodg.exe")) {
+            killProcessesByName(L"audiodg.exe");
         }
     }
 
@@ -303,7 +310,8 @@ void performInstall(bool launchAtStartup, bool launchNow) {
     if (!runHiddenProcess(tarCmd, exitCode) || exitCode != 0) {
         std::filesystem::remove(zipPath, ec);
         if (audioWasRunning) startServiceAndWait(L"Audiosrv");
-        uiDone(false, L"Failed to extract package to C:\\Program Files\\Undulate.");
+        uiDone(false, L"Failed to extract package to C:\\Program Files\\Undulate (tar exit code " +
+                          std::to_wstring(exitCode) + L").");
         CoUninitialize();
         return;
     }
@@ -390,6 +398,9 @@ void performUninstall() {
         uiProgress(35, L"Removing UndulateService...");
         uiLog(L"Uninstalling UndulateService...");
         runHiddenProcess(L"\"" + svcExe + L"\" --uninstall-service", exitCode);
+        if (isProcessRunning(L"UndulateService.exe")) {
+            killProcessesByName(L"UndulateService.exe");
+        }
 
         uiProgress(55, L"Restoring Windows audio endpoints...");
         uiLog(L"Restoring backed up endpoint FxProperties...");
@@ -399,8 +410,11 @@ void performUninstall() {
     uiProgress(70, L"Releasing UndulateAPO.dll...");
     bool audioWasRunning = false;
     stopServiceAndWait(L"Audiosrv", audioWasRunning);
-    for (int i = 0; i < 20 && isProcessRunning(L"audiodg.exe"); ++i) {
+    for (int i = 0; i < 15 && isProcessRunning(L"audiodg.exe"); ++i) {
         Sleep(200);
+    }
+    if (isProcessRunning(L"audiodg.exe")) {
+        killProcessesByName(L"audiodg.exe");
     }
 
     if (std::filesystem::exists(apoDll, ec)) {
@@ -465,7 +479,7 @@ LRESULT CALLBACK setupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         HWND hSub = CreateWindowW(L"STATIC",
                                   L"System-wide headphone equalizer & DSP engine for Windows 10/11 (x64).",
-                                  WS_CHILD | WS_VISIBLE, 24, 52, 490, 20, hwnd, nullptr, hInst, nullptr);
+                                  WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 52, 490, 20, hwnd, nullptr, hInst, nullptr);
         SendMessageW(hSub, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontBody), TRUE);
 
         g_chkStartup = CreateWindowW(L"BUTTON", L"Launch Undulate automatically at Windows startup",
