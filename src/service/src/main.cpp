@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 #include <atomic>
@@ -187,13 +188,13 @@ int installWindowsService() {
     // when hooking a newly connected audio device never stops UndulateService.
     SC_HANDLE svc = CreateServiceW(
         scm, kServiceName, kServiceDisplayName,
-        SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_ALL_ACCESS | WRITE_DAC, SERVICE_WIN32_OWN_PROCESS,
         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
         cmdLine.c_str(), nullptr, nullptr, L"AudioEndpointBuilder\0", nullptr, nullptr);
 
     if (svc == nullptr) {
         if (GetLastError() == ERROR_SERVICE_EXISTS) {
-            svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
+            svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS | READ_CONTROL | WRITE_DAC);
             if (svc != nullptr) {
                 ChangeServiceConfigW(
                     svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
@@ -207,6 +208,48 @@ int installWindowsService() {
         std::wcerr << L"CreateServiceW/OpenServiceW failed. Error: " << GetLastError() << L"\n";
         CloseServiceHandle(scm);
         return 1;
+    }
+
+    // Grant Authenticated Users permission to query & start UndulateService without UAC
+    // so UndulateTray (non-elevated) can automatically start it when launched from Start Menu.
+    {
+        DWORD needed = 0;
+        QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<BYTE> sdBuf(needed);
+            auto* pOldSd = reinterpret_cast<PSECURITY_DESCRIPTOR>(sdBuf.data());
+            if (QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, pOldSd, needed, &needed)) {
+                BOOL daclPresent = FALSE;
+                BOOL daclDefaulted = FALSE;
+                PACL pOldDacl = nullptr;
+                if (GetSecurityDescriptorDacl(pOldSd, &daclPresent, &pOldDacl, &daclDefaulted)) {
+                    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+                    PSID authUsersSid = nullptr;
+                    if (AllocateAndInitializeSid(&ntAuth, 1, SECURITY_AUTHENTICATED_USER_RID,
+                                                 0, 0, 0, 0, 0, 0, 0, &authUsersSid)) {
+                        EXPLICIT_ACCESSW ea{};
+                        ea.grfAccessPermissions = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG |
+                                                  SERVICE_INTERROGATE | SERVICE_START;
+                        ea.grfAccessMode = GRANT_ACCESS;
+                        ea.grfInheritance = NO_INHERITANCE;
+                        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(authUsersSid);
+
+                        PACL pNewDacl = nullptr;
+                        if (SetEntriesInAclW(1, &ea, pOldDacl, &pNewDacl) == ERROR_SUCCESS && pNewDacl) {
+                            SECURITY_DESCRIPTOR newSd{};
+                            if (InitializeSecurityDescriptor(&newSd, SECURITY_DESCRIPTOR_REVISION) &&
+                                SetSecurityDescriptorDacl(&newSd, TRUE, pNewDacl, FALSE)) {
+                                SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, &newSd);
+                            }
+                            LocalFree(pNewDacl);
+                        }
+                        FreeSid(authUsersSid);
+                    }
+                }
+            }
+        }
     }
 
     SERVICE_DESCRIPTIONW desc{};

@@ -10,15 +10,18 @@
 #include "undulate/tray/HttpWsServer.hpp"
 #include "undulate/tray/ProfileManager.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace undulate::tray {
 
-// Resident Windows System Tray application with hover submenus for EQ profile switching,
-// quick module toggles, Launch at Startup, and Open Web UI.
+// Resident Windows System Tray application with hover submenus for device switching,
+// EQ profile switching, quick module toggles, Launch at Startup, and Open Web UI.
 class TrayApp {
 public:
     TrayApp(ProfileManager& profiles, HttpWsServer& server);
@@ -31,6 +34,9 @@ private:
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    void monitorThreadMain();
+    bool isServiceRunning() const;
+    bool ensureServiceRunning(bool allowUacFallback);
     void updateTrayIcon();
     void showContextMenu();
     void syncDeviceAndVolume();
@@ -43,8 +49,18 @@ private:
 
     ProfileManager& profiles_;
     HttpWsServer& server_;
-    undulate::service::EndpointMonitor* localEndpointMonitor_ = nullptr;
 
+    std::atomic<bool> stopMonitor_{false};
+    std::thread monitorThread_;
+    std::mutex snapshotMutex_;
+    std::vector<undulate::service::AudioEndpointInfo> snapshotEndpoints_;
+    std::string snapshotDevId_;
+    std::string snapshotDevName_;
+    float snapshotVolDb_ = 0.0f;
+    bool snapshotValid_ = false;
+
+    bool menuOpen_ = false;
+    bool pendingUiSync_ = false;
     std::string lastEndpointId_;
     float lastVolumeDb_ = -999.0f;
     std::vector<std::string> menuProfileIds_;

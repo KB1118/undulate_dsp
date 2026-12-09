@@ -19,10 +19,15 @@ constexpr UINT kCmdOpenWebUi = 2001;
 constexpr UINT kCmdMasterToggle = 2002;
 constexpr UINT kCmdStartupToggle = 2003;
 constexpr UINT kCmdExit = 2004;
+constexpr UINT kCmdStartService = 2005;
 constexpr UINT kCmdProfileOff = 2010;
 constexpr UINT kCmdProfileBase = 2100; // 2100 .. 2499
 constexpr UINT kCmdQuickToggleBase = 2500;
 constexpr UINT kCmdDeviceBase = 2600;  // 2600 .. 2699
+
+constexpr UINT kMsgStateChanged = WM_APP + 2;
+constexpr UINT kMsgSyncDevice = WM_APP + 3;
+constexpr UINT kMsgSnapshotUpdated = WM_APP + 4;
 
 std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -48,10 +53,9 @@ TrayApp::TrayApp(ProfileManager& profiles, HttpWsServer& server)
     : profiles_(profiles), server_(server) {}
 
 TrayApp::~TrayApp() {
-    if (localEndpointMonitor_ != nullptr) {
-        localEndpointMonitor_->stop();
-        localEndpointMonitor_->Release();
-        localEndpointMonitor_ = nullptr;
+    stopMonitor_.store(true, std::memory_order_release);
+    if (monitorThread_.joinable()) {
+        monitorThread_.join();
     }
     if (hwnd_ != nullptr) {
         Shell_NotifyIconW(NIM_DELETE, &nid_);
@@ -126,7 +130,126 @@ HICON TrayApp::createWaveIcon(bool active) const {
     return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
+bool TrayApp::isServiceRunning() const {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, L"UndulateService", SERVICE_QUERY_STATUS);
+    bool running = false;
+    if (svc) {
+        SERVICE_STATUS status{};
+        if (QueryServiceStatus(svc, &status)) {
+            running = (status.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return running;
+}
+
+bool TrayApp::ensureServiceRunning(bool allowUacFallback) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+
+    SC_HANDLE svc = OpenServiceW(scm, L"UndulateService", SERVICE_QUERY_STATUS | SERVICE_START);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        if (err == ERROR_ACCESS_DENIED && allowUacFallback) {
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = L"sc.exe";
+            sei.lpParameters = L"start UndulateService";
+            sei.nShow = SW_HIDE;
+            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                WaitForSingleObject(sei.hProcess, 6000);
+                CloseHandle(sei.hProcess);
+            }
+            return isServiceRunning();
+        }
+        return false;
+    }
+
+    SERVICE_STATUS status{};
+    bool running = false;
+    if (QueryServiceStatus(svc, &status)) {
+        if (status.dwCurrentState == SERVICE_RUNNING) {
+            running = true;
+        } else {
+            if (status.dwCurrentState == SERVICE_STOPPED) {
+                StartServiceW(svc, 0, nullptr);
+            }
+            for (int i = 0; i < 20; ++i) {
+                Sleep(150);
+                if (!QueryServiceStatus(svc, &status)) break;
+                if (status.dwCurrentState == SERVICE_RUNNING) {
+                    running = true;
+                    break;
+                }
+            }
+        }
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
+
+void TrayApp::monitorThreadMain() {
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto* monitor = new undulate::service::EndpointMonitor(false, false);
+    monitor->start();
+
+    std::string prevId;
+    float prevVol = -999.0f;
+    uint32_t tick = 0;
+
+    while (!stopMonitor_.load(std::memory_order_acquire)) {
+        monitor->pollDefaultEndpoint();
+
+        std::wstring wId, wName;
+        float volDb = 0.0f;
+        float scalar = 1.0f;
+        monitor->currentDefaultDevice(wId, wName, volDb, scalar);
+        if (scalar <= 0.001f) volDb = -60.0f;
+
+        const std::string idUtf8 = wideToUtf8(wId);
+        const std::string nameUtf8 = wideToUtf8(wName);
+        const bool devChanged = (idUtf8 != prevId);
+        const bool volChanged = (std::abs(volDb - prevVol) > 0.2f);
+
+        if (devChanged || volChanged || (tick % 8 == 0)) {
+            auto eps = monitor->listActiveEndpoints();
+            std::lock_guard<std::mutex> lock(snapshotMutex_);
+            snapshotEndpoints_ = std::move(eps);
+            snapshotDevId_ = idUtf8;
+            snapshotDevName_ = nameUtf8;
+            snapshotVolDb_ = volDb;
+            snapshotValid_ = true;
+        }
+
+        if ((devChanged || volChanged) && hwnd_ != nullptr) {
+            prevId = idUtf8;
+            prevVol = volDb;
+            PostMessageW(hwnd_, kMsgSnapshotUpdated, 0, 0);
+        }
+
+        ++tick;
+        Sleep(250);
+    }
+
+    monitor->stop();
+    monitor->Release();
+    if (SUCCEEDED(hrCo)) {
+        CoUninitialize();
+    }
+}
+
 bool TrayApp::createAndRun() {
+    // Ensure UndulateService is running before attaching to shared memory.
+    ensureServiceRunning(true);
+    profiles_.ensureGlobalSharedMemorySynced();
+
     const wchar_t* kClassName = L"UndulateTrayWindowClass";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -143,12 +266,8 @@ bool TrayApp::createAndRun() {
     iconActive_ = createWaveIcon(true);
     iconBypassed_ = createWaveIcon(false);
 
-    // Always run local EndpointMonitor in the interactive desktop session (Session 1)
-    // so plug/unplug and default-device transitions are detected immediately.
-    localEndpointMonitor_ = new undulate::service::EndpointMonitor(false, false);
-    localEndpointMonitor_->start();
-
-    syncDeviceAndVolume();
+    stopMonitor_.store(false, std::memory_order_release);
+    monitorThread_ = std::thread(&TrayApp::monitorThreadMain, this);
 
     nid_.cbSize = sizeof(nid_);
     nid_.hWnd = hwnd_;
@@ -159,13 +278,13 @@ bool TrayApp::createAndRun() {
     Shell_NotifyIconW(NIM_ADD, &nid_);
 
     server_.setOnStateChanged([this]() {
-        if (hwnd_) PostMessageW(hwnd_, WM_APP + 2, 0, 0);
+        if (hwnd_) PostMessageW(hwnd_, kMsgStateChanged, 0, 0);
     });
     server_.setOnSyncDeviceRequested([this]() {
-        if (hwnd_) PostMessageW(hwnd_, WM_APP + 3, 0, 0);
+        if (hwnd_) PostMessageW(hwnd_, kMsgSyncDevice, 0, 0);
     });
 
-    SetTimer(hwnd_, kPollTimerId, 250, nullptr);
+    SetTimer(hwnd_, kPollTimerId, 500, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -200,17 +319,30 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         return 0;
 
-    case WM_APP + 2:
+    case kMsgStateChanged:
+        if (menuOpen_) {
+            pendingUiSync_ = true;
+            return 0;
+        }
         updateTrayIcon();
         Shell_NotifyIconW(NIM_MODIFY, &nid_);
         return 0;
 
-    case WM_APP + 3:
+    case kMsgSyncDevice:
+    case kMsgSnapshotUpdated:
+        if (menuOpen_) {
+            pendingUiSync_ = true;
+            return 0;
+        }
         syncDeviceAndVolume();
         return 0;
 
     case WM_TIMER:
         if (wParam == kPollTimerId) {
+            if (menuOpen_) {
+                pendingUiSync_ = true;
+                return 0;
+            }
             syncDeviceAndVolume();
         }
         return 0;
@@ -222,6 +354,10 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         if (cmd == kCmdOpenWebUi) {
             openWebUi();
+        } else if (cmd == kCmdStartService) {
+            ensureServiceRunning(true);
+            profiles_.ensureGlobalSharedMemorySynced();
+            changed = true;
         } else if (cmd == kCmdMasterToggle) {
             cfg.masterEnabled = !cfg.masterEnabled;
             profiles_.updateActiveConfig(cfg);
@@ -243,8 +379,11 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             const std::wstring& devId = menuDeviceIds_[cmd - kCmdDeviceBase];
             if (undulate::service::EndpointMonitor::setDefaultEndpoint(devId)) {
                 Sleep(60);
-                syncDeviceAndVolume();
+                // Snapshot thread will push update; also sync immediately if available.
+                std::lock_guard<std::mutex> lock(snapshotMutex_);
+                snapshotDevId_ = wideToUtf8(devId);
             }
+            syncDeviceAndVolume();
         } else if (cmd >= kCmdQuickToggleBase && cmd < kCmdQuickToggleBase + 9) {
             switch (cmd - kCmdQuickToggleBase) {
             case 0: cfg.autoEq.enabled = !cfg.autoEq.enabled; break;
@@ -292,18 +431,19 @@ void TrayApp::syncDeviceAndVolume() {
     std::string devId;
     std::string devName;
     float volDb = 0.0f;
+    bool haveSnapshot = false;
 
-    if (localEndpointMonitor_ != nullptr) {
-        localEndpointMonitor_->pollDefaultEndpoint();
-        std::wstring wId, wName;
-        float scalar = 1.0f;
-        localEndpointMonitor_->currentDefaultDevice(wId, wName, volDb, scalar);
-        if (scalar <= 0.001f) volDb = -60.0f;
-        devId = wideToUtf8(wId);
-        devName = wideToUtf8(wName);
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        if (snapshotValid_ && !snapshotDevId_.empty()) {
+            devId = snapshotDevId_;
+            devName = snapshotDevName_;
+            volDb = snapshotVolDb_;
+            haveSnapshot = true;
+        }
     }
 
-    if (devId.empty()) {
+    if (!haveSnapshot) {
         const auto rt = profiles_.readRuntimeInfo();
         if (rt.activeEndpointId[0] != '\0') {
             devId = rt.activeEndpointId;
@@ -333,10 +473,19 @@ void TrayApp::syncDeviceAndVolume() {
 }
 
 void TrayApp::showContextMenu() {
+    if (menuOpen_) return;
+
     const auto state = profiles_.activeDeviceState();
     const auto& cfg = state.config;
     const auto allProfiles = profiles_.listProfiles();
     const auto settings = profiles_.settings();
+    const bool svcRunning = isServiceRunning();
+
+    std::vector<undulate::service::AudioEndpointInfo> endpoints;
+    {
+        std::lock_guard<std::mutex> lock(snapshotMutex_);
+        endpoints = snapshotEndpoints_;
+    }
 
     HMENU menu = CreatePopupMenu();
     HMENU deviceSub = CreatePopupMenu();
@@ -344,21 +493,21 @@ void TrayApp::showContextMenu() {
     HMENU togglesSub = CreatePopupMenu();
 
     menuDeviceIds_.clear();
-    if (localEndpointMonitor_ != nullptr) {
-        const auto endpoints = localEndpointMonitor_->listActiveEndpoints();
-        for (size_t i = 0; i < endpoints.size() && i < 64; ++i) {
-            const auto& ep = endpoints[i];
-            menuDeviceIds_.push_back(ep.id);
-            const std::wstring label = ep.friendlyName + (ep.isHooked ? L"" : L" (unhooked)");
-            AppendMenuW(deviceSub, MF_STRING | (ep.isDefault ? MF_CHECKED : 0),
-                        kCmdDeviceBase + static_cast<UINT>(i), label.c_str());
-        }
-        if (endpoints.empty()) {
-            AppendMenuW(deviceSub, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"No active output devices");
-        }
+    for (size_t i = 0; i < endpoints.size() && i < 64; ++i) {
+        const auto& ep = endpoints[i];
+        menuDeviceIds_.push_back(ep.id);
+        const std::wstring label = ep.friendlyName + (ep.isHooked ? L"" : L" (unhooked)");
+        AppendMenuW(deviceSub, MF_STRING | (ep.isDefault ? MF_CHECKED : 0),
+                    kCmdDeviceBase + static_cast<UINT>(i), label.c_str());
+    }
+    if (endpoints.empty()) {
+        AppendMenuW(deviceSub, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"No active output devices");
     }
     const std::wstring devLabel = L"Output: " + utf8ToWide(state.deviceName);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(deviceSub), devLabel.c_str());
+    if (!svcRunning) {
+        AppendMenuW(menu, MF_STRING, kCmdStartService, L"Start Audio Service (Stopped)");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (cfg.masterEnabled ? MF_CHECKED : 0),
@@ -408,10 +557,18 @@ void TrayApp::showContextMenu() {
     POINT pt{};
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd_);
+    menuOpen_ = true;
+    pendingUiSync_ = false;
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd_, nullptr);
+    menuOpen_ = false;
     PostMessageW(hwnd_, WM_NULL, 0, 0);
 
     DestroyMenu(menu);
+
+    if (pendingUiSync_) {
+        pendingUiSync_ = false;
+        PostMessageW(hwnd_, kMsgSyncDevice, 0, 0);
+    }
 }
 
 void TrayApp::openWebUi() {
