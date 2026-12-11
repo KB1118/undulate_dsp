@@ -556,3 +556,31 @@ UNDULATE_TEST(ApoInitializeBindsToEndpointPropertiesAndRoutesPerEndpoint) {
     FreeLibrary(dll);
     CoUninitialize();
 }
+
+UNDULATE_TEST(EndpointMonitorCallbacksDeferRebindWithoutBlocking) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto* monitor = new undulate::service::EndpointMonitor(true, false);
+    EXPECT_TRUE(monitor->start());
+
+    const uint64_t revBefore = monitor->deviceRevision();
+    AUDIO_VOLUME_NOTIFICATION_DATA volData{};
+    volData.fMasterVolume = 0.5f;
+
+    // Trigger COM notification callbacks directly; none may block or re-enter MMDevApi synchronously.
+    EXPECT_TRUE(monitor->OnDeviceStateChanged(L"{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+                                              DEVICE_STATE_ACTIVE) == S_OK);
+    EXPECT_TRUE(monitor->consumeRescanNeeded());
+    EXPECT_TRUE(monitor->OnDefaultDeviceChanged(eRender, eMultimedia,
+                                                L"{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}") == S_OK);
+    EXPECT_TRUE(monitor->OnDeviceRemoved(L"{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}") == S_OK);
+    EXPECT_TRUE(monitor->OnNotify(&volData) == S_OK);
+    EXPECT_TRUE(monitor->deviceRevision() >= revBefore + 3);
+
+    // Worker loop drains deferred rebind and volume refresh cleanly.
+    monitor->pollDefaultEndpoint();
+    monitor->pollDefaultEndpoint();
+
+    monitor->stop();
+    monitor->Release();
+    CoUninitialize();
+}

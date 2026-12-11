@@ -263,6 +263,8 @@ bool EndpointMonitor::start() {
 
     stopping_.store(false, std::memory_order_release);
     rescanNeeded_.store(false, std::memory_order_release);
+    rebindNeeded_.store(false, std::memory_order_release);
+    volumeRefreshNeeded_.store(false, std::memory_order_release);
 
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(hrCo)) {
@@ -471,6 +473,13 @@ void EndpointMonitor::pollDefaultEndpoint() {
         return;
     }
 
+    // Drain any notification-deferred rebind safely outside MMDevApi COM callbacks.
+    if (rebindNeeded_.exchange(false, std::memory_order_acq_rel)) {
+        volumeRefreshNeeded_.store(false, std::memory_order_release);
+        bindDefaultEndpoint();
+        return;
+    }
+
     IMMDeviceEnumerator* enumPtr = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -495,11 +504,13 @@ void EndpointMonitor::pollDefaultEndpoint() {
         return;
     }
 
+    HRESULT hrVol = S_OK;
     if (defDev != nullptr) {
         name = queryDeviceFriendlyName(defDev);
         IAudioEndpointVolume* vol = nullptr;
-        if (SUCCEEDED(defDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
-                                       reinterpret_cast<void**>(&vol))) && vol != nullptr) {
+        hrVol = defDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                 reinterpret_cast<void**>(&vol));
+        if (SUCCEEDED(hrVol) && vol != nullptr) {
             vol->GetMasterVolumeLevel(&volDb);
             vol->GetMasterVolumeLevelScalar(&volScalar);
             vol->Release();
@@ -507,6 +518,13 @@ void EndpointMonitor::pollDefaultEndpoint() {
         defDev->Release();
     }
 
+    if (isComDisconnectedError(hrVol)) {
+        recreateEnumerator();
+        bindDefaultEndpoint();
+        return;
+    }
+
+    const bool volNotifyPending = volumeRefreshNeeded_.exchange(false, std::memory_order_acq_rel);
     bool changedDevice = false;
     bool changedVol = false;
     std::wstring curName;
@@ -515,7 +533,8 @@ void EndpointMonitor::pollDefaultEndpoint() {
         const bool nameChanged = !id.empty() && !name.empty() && (name != currentDeviceName_);
         const bool needVolRebind = !id.empty() && (endpointVolume_ == nullptr);
         changedDevice = (id != currentDeviceId_) || nameChanged || needVolRebind;
-        changedVol = (std::abs(volDb - currentVolumeDb_) > 0.2f || std::abs(volScalar - currentVolumeScalar_) > 0.01f);
+        changedVol = volNotifyPending ||
+                     (std::abs(volDb - currentVolumeDb_) > 0.2f || std::abs(volScalar - currentVolumeScalar_) > 0.01f);
         if (!changedDevice && changedVol) {
             currentVolumeDb_ = volDb;
             currentVolumeScalar_ = volScalar;
@@ -695,7 +714,9 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceStateChanged(LPCWSTR /*pwstrD
         // Defer registry hook & Audiosrv restart to the service worker loop (outside COM callback).
         rescanNeeded_.store(true, std::memory_order_release);
     }
-    bindDefaultEndpoint();
+    // Never invoke IMMDeviceEnumerator / IMMDevice::Activate / RegisterControlChangeNotify inside
+    // MMDevApi notification callbacks: MMDevApi holds an internal lock here and re-entering it deadlocks.
+    rebindNeeded_.store(true, std::memory_order_release);
     deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
@@ -705,14 +726,14 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceAdded(LPCWSTR /*pwstrDeviceId
     if (autoHookEndpoints_) {
         rescanNeeded_.store(true, std::memory_order_release);
     }
-    bindDefaultEndpoint();
+    rebindNeeded_.store(true, std::memory_order_release);
     deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) {
     if (stopping_.load(std::memory_order_acquire)) return S_OK;
-    bindDefaultEndpoint();
+    rebindNeeded_.store(true, std::memory_order_release);
     deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
@@ -721,7 +742,7 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDefaultDeviceChanged(
     EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) {
     if (stopping_.load(std::memory_order_acquire)) return S_OK;
     if (flow == eRender && (role == eConsole || role == eMultimedia)) {
-        bindDefaultEndpoint();
+        rebindNeeded_.store(true, std::memory_order_release);
         deviceRevision_.fetch_add(1, std::memory_order_release);
     }
     return S_OK;
@@ -730,7 +751,7 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDefaultDeviceChanged(
 HRESULT STDMETHODCALLTYPE EndpointMonitor::OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY key) {
     if (stopping_.load(std::memory_order_acquire)) return S_OK;
     if (key.fmtid == PKEY_Device_FriendlyName.fmtid && key.pid == PKEY_Device_FriendlyName.pid) {
-        bindDefaultEndpoint();
+        rebindNeeded_.store(true, std::memory_order_release);
         deviceRevision_.fetch_add(1, std::memory_order_release);
     }
     return S_OK;
@@ -738,33 +759,8 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnPropertyValueChanged(LPCWSTR /*pwst
 
 HRESULT STDMETHODCALLTYPE EndpointMonitor::OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA pNotify) {
     if (pNotify == nullptr || stopping_.load(std::memory_order_acquire)) return S_OK;
-
-    IAudioEndpointVolume* volPtr = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        volPtr = endpointVolume_;
-        if (volPtr != nullptr) {
-            volPtr->AddRef();
-        }
-    }
-
-    float volDb = 0.0f;
-    if (volPtr != nullptr) {
-        volPtr->GetMasterVolumeLevel(&volDb);
-        volPtr->Release();
-    }
-
-    std::wstring id;
-    std::wstring name;
-    const float volScalar = pNotify->fMasterVolume;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        currentVolumeDb_ = volDb;
-        currentVolumeScalar_ = volScalar;
-        id = currentDeviceId_;
-        name = currentDeviceName_;
-    }
-    publishStateToSharedMemory(id, name, volDb, volScalar);
+    // Defer volume readout + shared memory publish to pollDefaultEndpoint() outside COM callback.
+    volumeRefreshNeeded_.store(true, std::memory_order_release);
     return S_OK;
 }
 

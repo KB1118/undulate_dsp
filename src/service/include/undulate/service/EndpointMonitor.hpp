@@ -74,6 +74,8 @@ private:
     std::atomic<uint64_t> deviceRevision_{0};
     std::atomic<bool> stopping_{false};
     std::atomic<bool> rescanNeeded_{false};
+    std::atomic<bool> rebindNeeded_{false};
+    std::atomic<bool> volumeRefreshNeeded_{false};
     bool autoHookEndpoints_ = false;
     bool publishSharedMemory_ = true;
     bool comInitialized_ = false;
