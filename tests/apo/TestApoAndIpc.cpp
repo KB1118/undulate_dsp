@@ -16,9 +16,11 @@
 #include <ksmedia.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 using namespace undulate::dsp;
@@ -291,4 +293,62 @@ UNDULATE_TEST(EndpointUtilityAndWasapiEnumeration) {
         EXPECT_FALSE(ep.guid.empty());
     }
     monitor->Release();
+}
+
+UNDULATE_TEST(EndpointMonitorStartStopAndConcurrentPollStress) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        auto* monitor = new undulate::service::EndpointMonitor(false, false);
+        EXPECT_TRUE(monitor->start());
+
+        std::atomic<bool> stopWorker{false};
+        std::thread poller([&]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            while (!stopWorker.load(std::memory_order_acquire)) {
+                monitor->pollDefaultEndpoint();
+                std::wstring id, name;
+                float volDb = 0.0f, scalar = 1.0f;
+                monitor->currentDefaultDevice(id, name, volDb, scalar);
+                Sleep(15);
+            }
+            CoUninitialize();
+        });
+
+        Sleep(70);
+        stopWorker.store(true, std::memory_order_release);
+        poller.join();
+        monitor->stop();
+        monitor->Release();
+    }
+    CoUninitialize();
+}
+
+UNDULATE_TEST(SharedMemoryRuntimeVolumeSyncWithoutClobberingConfig) {
+    SharedMemoryTransport writer;
+    SharedMemoryTransport reader;
+    EXPECT_TRUE(writer.openOrCreate(L"Local\\UndulateRuntimeSyncTestMem", true));
+    EXPECT_TRUE(reader.openOrCreate(L"Local\\UndulateRuntimeSyncTestMem", false));
+
+    SharedDspConfig cfg{};
+    initializeDefaultSharedConfig(cfg);
+    cfg.equalLoudnessEnabled = 1;
+    cfg.equalLoudnessVolumeDb = -15.0f;
+    writer.writeConfig(cfg);
+
+    SharedRuntimeInfo rt{};
+    rt.serviceRunning = 1;
+    rt.windowsVolumeDb = -32.0f;
+    rt.windowsVolumeScalar = 0.25f;
+    writer.writeRuntimeInfo(rt);
+
+    uint64_t rtSeq = 0;
+    SharedRuntimeInfo outRt{};
+    EXPECT_TRUE(reader.readRuntimeInfoIfChanged(rtSeq, outRt));
+    EXPECT_FALSE(reader.readRuntimeInfoIfChanged(rtSeq, outRt));
+    EXPECT_NEAR(outRt.windowsVolumeDb, -32.0f, 1e-4);
+
+    // Config remains untouched by runtime updates
+    SharedDspConfig outCfg{};
+    EXPECT_TRUE(reader.readConfig(outCfg));
+    EXPECT_NEAR(outCfg.equalLoudnessVolumeDb, -15.0f, 1e-4);
 }

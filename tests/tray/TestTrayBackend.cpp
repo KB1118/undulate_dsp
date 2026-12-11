@@ -8,9 +8,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -260,5 +263,80 @@ UNDULATE_TEST(HttpWsServerApiAndConfigUpdate) {
     EXPECT_TRUE(devJson.get("devices")->isArray());
 
     srv.stop();
+    std::filesystem::remove_all(testDir, ec);
+}
+
+UNDULATE_TEST(ProfileManagerBypassForExitPreservesSavedState) {
+    const auto testDir = std::filesystem::temp_directory_path() / "undulate_test_exit_bypass";
+    std::error_code ec;
+    std::filesystem::remove_all(testDir, ec);
+
+    {
+        ProfileManager pm;
+        EXPECT_TRUE(pm.initialize(testDir, "assets", L"Local\\UndulateExitBypassTestMem"));
+        auto cfg = pm.activeConfig();
+        cfg.masterEnabled = true;
+        pm.updateActiveConfig(cfg);
+
+        pm.bypassSharedMemoryForExit();
+
+        undulate::ipc::SharedMemoryTransport reader;
+        EXPECT_TRUE(reader.openOrCreate(L"Local\\UndulateExitBypassTestMem", false));
+        undulate::ipc::SharedDspConfig sCfg{};
+        EXPECT_TRUE(reader.readConfig(sCfg));
+        EXPECT_TRUE(sCfg.masterEnabled == 0);
+        EXPECT_TRUE(pm.activeConfig().masterEnabled);
+
+        // Also verify autoSwitchPerDevice == false keeps updated deviceName
+        auto settings = pm.settings();
+        settings.autoSwitchPerDevice = false;
+        pm.updateSettings(settings, false);
+        pm.onActiveDeviceChanged("dev_usb_dac", "USB DAC");
+        EXPECT_TRUE(pm.activeDeviceState().deviceName == "USB DAC");
+    }
+
+    ProfileManager reloaded;
+    EXPECT_TRUE(reloaded.initialize(testDir, "assets", L"Local\\UndulateExitBypassTestMem"));
+    EXPECT_TRUE(reloaded.activeConfig().masterEnabled);
+    EXPECT_TRUE(reloaded.activeDeviceState().deviceName == "USB DAC");
+
+    std::filesystem::remove_all(testDir, ec);
+}
+
+UNDULATE_TEST(HttpWsServerStopUnblocksKeepAliveSockets) {
+    const auto testDir = std::filesystem::temp_directory_path() / "undulate_test_http_stop";
+    std::error_code ec;
+    std::filesystem::remove_all(testDir, ec);
+
+    ProfileManager pm;
+    EXPECT_TRUE(pm.initialize(testDir, "assets", L"Local\\UndulateHttpStopTestMem"));
+
+    HttpWsServer srv(pm, "web");
+    EXPECT_TRUE(srv.start(0));
+    const uint16_t port = srv.boundPort();
+    EXPECT_TRUE(port != 0);
+
+    // Open a raw keep-alive TCP socket and send a GET without Connection: close
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    EXPECT_TRUE(sock != INVALID_SOCKET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    EXPECT_TRUE(connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const std::string req = "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    send(sock, req.data(), static_cast<int>(req.size()), 0);
+    char buf[256]{};
+    recv(sock, buf, sizeof(buf), 0);
+
+    // stop() should unblock the keep-alive client thread promptly (<< 15s SO_RCVTIMEO)
+    const auto t0 = std::chrono::steady_clock::now();
+    srv.stop();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(elapsedMs < 2000);
+
+    closesocket(sock);
     std::filesystem::remove_all(testDir, ec);
 }
