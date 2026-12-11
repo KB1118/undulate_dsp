@@ -346,16 +346,17 @@ bool TrayApp::createAndRun() {
     ensureServiceRunning(true);
     profiles_.ensureGlobalSharedMemorySynced();
 
-    const wchar_t* kClassName = L"UndulateTrayWindowClass";
+    taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = TrayApp::windowProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = kClassName;
+    wc.lpszClassName = kTrayWindowClassName;
     RegisterClassExW(&wc);
 
     hwnd_ = CreateWindowExW(
-        0, kClassName, L"Undulate", 0,
+        0, kTrayWindowClassName, kTrayWindowTitle, 0,
         0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), this);
     if (!hwnd_) return false;
 
@@ -370,8 +371,7 @@ bool TrayApp::createAndRun() {
     nid_.uID = kTrayIconId;
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kTrayCallbackMsg;
-    updateTrayIcon();
-    trayIconAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE);
+    ensureTrayIcon();
 
     server_.setOnStateChanged([this]() {
         if (hwnd_ && !exiting_) PostMessageW(hwnd_, kMsgStateChanged, 0, 0);
@@ -476,6 +476,12 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         syncDeviceAndVolume();
         return 0;
 
+    case kMsgRestoreTray:
+        if (!exiting_) {
+            ensureTrayIcon();
+        }
+        return 0;
+
     case WM_TIMER:
         if (exiting_) return 0;
         if (wParam == kPollTimerId) {
@@ -549,7 +555,19 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         KillTimer(hwnd, kPollTimerId);
         return 0;
     }
+    if (taskbarCreatedMsg_ != 0 && msg == taskbarCreatedMsg_ && !exiting_) {
+        ensureTrayIcon();
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void TrayApp::ensureTrayIcon() {
+    if (exiting_ || hwnd_ == nullptr) return;
+    updateTrayIcon();
+    if (!trayIconAdded_ || !Shell_NotifyIconW(NIM_MODIFY, &nid_)) {
+        trayIconAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE);
+    }
 }
 
 void TrayApp::updateTrayIcon() {

@@ -24,6 +24,10 @@ namespace undulate::tray {
 // EQ profile switching, quick module toggles, Launch at Startup, and Open Web UI.
 class TrayApp {
 public:
+    static constexpr const wchar_t* kTrayWindowClassName = L"UndulateTrayWindowClass";
+    static constexpr const wchar_t* kTrayWindowTitle = L"Undulate";
+    static constexpr UINT kMsgRestoreTray = WM_APP + 5;
+
     TrayApp(ProfileManager& profiles, HttpWsServer& server);
     ~TrayApp();
 
@@ -39,6 +43,7 @@ private:
     bool ensureServiceRunning(bool allowUacFallback);
     static bool sendServicePipeCommand(const char* command, std::string* outReply = nullptr);
     void stopServiceGracefully();
+    void ensureTrayIcon();
     void removeTrayIcon();
     void updateTrayIcon();
     void showContextMenu();
@@ -47,6 +52,7 @@ private:
 
     HWND hwnd_ = nullptr;
     NOTIFYICONDATAW nid_{};
+    UINT taskbarCreatedMsg_ = 0;
     bool trayIconAdded_ = false;
     bool exiting_ = false;
     HICON iconActive_ = nullptr;

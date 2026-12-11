@@ -8,14 +8,9 @@
 #include <windows.h>
 #include <shlobj.h>
 
-#include <algorithm>
 #include <csignal>
 #include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <sstream>
 #include <string>
-#include <thread>
 
 namespace {
 
@@ -45,19 +40,6 @@ std::filesystem::path getAppDataDir() {
     return getExeDirectory() / L"data";
 }
 
-uint16_t readConfiguredPort(const std::filesystem::path& dataDir) {
-    std::ifstream in(dataDir / L"settings.json", std::ios::binary);
-    if (!in) return 48123;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    undulate::tray::json::Value root;
-    if (undulate::tray::json::parse(ss.str(), root) && root.isObject()) {
-        const double p = root.getNumber("port", 48123.0);
-        return static_cast<uint16_t>(std::clamp(p, 1024.0, 65535.0));
-    }
-    return 48123;
-}
-
 volatile bool g_headlessStop = false;
 void onSigInt(int) { g_headlessStop = true; }
 
@@ -75,13 +57,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     HANDLE singleInstanceMutex = nullptr;
     if (!headless) {
         singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\UndulateTraySingleInstance");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            // Already running: open existing UI port in browser and exit cleanly.
-            if (singleInstanceMutex) CloseHandle(singleInstanceMutex);
-            const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(readConfiguredPort(dataDir));
-            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            CoUninitialize();
-            return 0;
+        if (singleInstanceMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+            // Wait briefly in case a previous instance is currently finishing its tray Exit shutdown.
+            const DWORD waitRes = WaitForSingleObject(singleInstanceMutex, 3000);
+            if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+                // Already running in tray: ensure tray icon is visible and exit without opening the browser UI.
+                if (HWND existing = FindWindowExW(
+                        HWND_MESSAGE, nullptr,
+                        undulate::tray::TrayApp::kTrayWindowClassName,
+                        undulate::tray::TrayApp::kTrayWindowTitle)) {
+                    PostMessageW(existing, undulate::tray::TrayApp::kMsgRestoreTray, 0, 0);
+                }
+                CloseHandle(singleInstanceMutex);
+                CoUninitialize();
+                return 0;
+            }
         }
     }
 
@@ -109,7 +99,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     server.stop();
-    if (singleInstanceMutex) CloseHandle(singleInstanceMutex);
+    if (singleInstanceMutex) {
+        ReleaseMutex(singleInstanceMutex);
+        CloseHandle(singleInstanceMutex);
+    }
     CoUninitialize();
     return 0;
 }
