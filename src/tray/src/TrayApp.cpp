@@ -23,7 +23,6 @@ constexpr UINT kCmdStartService = 2005;
 constexpr UINT kCmdProfileOff = 2010;
 constexpr UINT kCmdProfileBase = 2100; // 2100 .. 2499
 constexpr UINT kCmdQuickToggleBase = 2500;
-constexpr UINT kCmdDeviceBase = 2600;  // 2600 .. 2699
 
 constexpr UINT kMsgStateChanged = WM_APP + 2;
 constexpr UINT kMsgSyncDevice = WM_APP + 3;
@@ -522,25 +521,6 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         } else if (cmd >= kCmdProfileBase && cmd < kCmdProfileBase + menuProfileIds_.size()) {
             profiles_.activateProfile(menuProfileIds_[cmd - kCmdProfileBase]);
             changed = true;
-        } else if (cmd >= kCmdDeviceBase && cmd < kCmdDeviceBase + menuDeviceIds_.size()) {
-            const size_t idx = cmd - kCmdDeviceBase;
-            const std::wstring devId = menuDeviceIds_[idx];
-            const std::string devName = (idx < menuDeviceNames_.size()) ? menuDeviceNames_[idx] : std::string{};
-            if (undulate::service::EndpointMonitor::setDefaultEndpoint(devId)) {
-                Sleep(60);
-                std::lock_guard<std::mutex> lock(snapshotMutex_);
-                snapshotDevId_ = wideToUtf8(devId);
-                if (!devName.empty()) {
-                    snapshotDevName_ = devName;
-                }
-                for (auto& ep : snapshotEndpoints_) {
-                    ep.isDefault = (ep.id == devId);
-                    if (ep.isDefault) {
-                        snapshotVolDb_ = (ep.volumeScalar <= 0.001f) ? -60.0f : ep.volumeDb;
-                    }
-                }
-            }
-            syncDeviceAndVolume();
         } else if (cmd >= kCmdQuickToggleBase && cmd < kCmdQuickToggleBase + 9) {
             switch (cmd - kCmdQuickToggleBase) {
             case 0: cfg.autoEq.enabled = !cfg.autoEq.enabled; break;
@@ -648,25 +628,19 @@ void TrayApp::showContextMenu() {
     }
 
     HMENU menu = CreatePopupMenu();
-    HMENU deviceSub = CreatePopupMenu();
     HMENU profileSub = CreatePopupMenu();
     HMENU togglesSub = CreatePopupMenu();
 
-    menuDeviceIds_.clear();
-    menuDeviceNames_.clear();
-    for (size_t i = 0; i < endpoints.size() && i < 64; ++i) {
-        const auto& ep = endpoints[i];
-        menuDeviceIds_.push_back(ep.id);
-        menuDeviceNames_.push_back(wideToUtf8(ep.friendlyName));
-        const std::wstring label = ep.friendlyName + (ep.isHooked ? L"" : L" (unhooked)");
-        AppendMenuW(deviceSub, MF_STRING | (ep.isDefault ? MF_CHECKED : 0),
-                    kCmdDeviceBase + static_cast<UINT>(i), label.c_str());
+    bool activeHooked = true;
+    for (const auto& ep : endpoints) {
+        if (ep.isDefault) {
+            activeHooked = ep.isHooked;
+            break;
+        }
     }
-    if (endpoints.empty()) {
-        AppendMenuW(deviceSub, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"No active output devices");
-    }
-    const std::wstring devLabel = L"Output: " + utf8ToWide(state.deviceName);
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(deviceSub), devLabel.c_str());
+    const std::wstring devLabel = L"Output: " + utf8ToWide(state.deviceName) +
+                                  (activeHooked ? L"" : L" (APO unhooked)");
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, devLabel.c_str());
     if (!svcRunning) {
         AppendMenuW(menu, MF_STRING, kCmdStartService, L"Start Audio Service (Stopped)");
     }

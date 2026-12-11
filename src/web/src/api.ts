@@ -18,11 +18,6 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getState: () => jsonFetch<AppState>('/api/state'),
   getDevices: () => jsonFetch<{ devices: AudioEndpointItem[] }>('/api/devices'),
-  setDefaultDevice: (deviceId: string, deviceName: string) =>
-    jsonFetch<AppState>('/api/device/set-default', {
-      method: 'POST',
-      body: JSON.stringify({ deviceId, deviceName })
-    }),
   getCurvePreview: () => jsonFetch<CurvePreview>('/api/curve-preview'),
   updateConfig: (partial: Partial<DspConfig>) =>
     jsonFetch<AppState>('/api/config', { method: 'POST', body: JSON.stringify(partial) }),

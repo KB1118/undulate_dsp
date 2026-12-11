@@ -24,7 +24,6 @@ import { ModuleDetailView } from './components/ModuleViews';
 import {
   AppSettings,
   AppState,
-  AudioEndpointItem,
   BUILTIN_GEQ_PRESETS,
   CurvePreview,
   DspConfig,
@@ -69,7 +68,6 @@ const MODULE_LABELS: Record<ModuleId, string> = {
 
 export const App: React.FC = () => {
   const [state, setState] = useState<AppState | null>(null);
-  const [devices, setDevices] = useState<AudioEndpointItem[]>([]);
   const [curve, setCurve] = useState<CurvePreview | null>(null);
   const [selectedModule, setSelectedModule] = useState<ModuleId>('autoEq');
   const [showSettings, setShowSettings] = useState(false);
@@ -81,9 +79,8 @@ export const App: React.FC = () => {
 
   const refreshCurve = useCallback(async () => {
     try {
-      const [c, d] = await Promise.all([api.getCurvePreview(), api.getDevices()]);
+      const c = await api.getCurvePreview();
       setCurve(c);
-      setDevices(d.devices);
     } catch {
       // ignore transient
     }
@@ -246,35 +243,7 @@ export const App: React.FC = () => {
           <div className="device-badge">
             <span className={`device-dot ${config.masterEnabled ? 'active' : ''}`} />
             <div style={{ minWidth: 0, flex: 1 }}>
-              {devices.length > 0 ? (
-                <select
-                  className="device-select"
-                  aria-label="Output audio device"
-                  value={device.id}
-                  onChange={async (e) => {
-                    const chosen = devices.find((d) => d.id === e.target.value);
-                    if (!chosen) return;
-                    try {
-                      const next = await api.setDefaultDevice(chosen.id, chosen.name);
-                      setState(next);
-                      await refreshCurve();
-                    } catch (err) {
-                      setError((err as Error).message);
-                    }
-                  }}
-                >
-                  {!devices.some((d) => d.id === device.id) && (
-                    <option value={device.id}>{device.name}</option>
-                  )}
-                  {devices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <div className="device-name">{device.name}</div>
-              )}
+              <div className="device-name" title={device.name}>{device.name}</div>
               <div className="device-meta">
                 Volume {device.windowsVolumeDb.toFixed(0)} dB · {telemetry.sampleRate} Hz
               </div>

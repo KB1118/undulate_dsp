@@ -3,6 +3,8 @@
 
 #include <functiondiscoverykeys_devpkey.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
+#include <devicetopology.h>
 #include <mmreg.h>
 
 #include <algorithm>
@@ -67,6 +69,184 @@ HRESULT resolveDefaultRenderDevice(
         }
     }
     return hr;
+}
+
+std::wstring queryDefaultEndpointIdForRole(IMMDeviceEnumerator* enumPtr, ERole role) {
+    if (enumPtr == nullptr) return {};
+    IMMDevice* dev = nullptr;
+    std::wstring id;
+    if (SUCCEEDED(enumPtr->GetDefaultAudioEndpoint(eRender, role, &dev)) && dev != nullptr) {
+        LPWSTR rawId = nullptr;
+        if (SUCCEEDED(dev->GetId(&rawId)) && rawId != nullptr) {
+            id = rawId;
+            CoTaskMemFree(rawId);
+        }
+        dev->Release();
+    }
+    return id;
+}
+
+// Returns 1 = connected, 0 = disconnected, -1 = unknown/unsupported.
+int queryJackConnected(IMMDevice* dev) {
+    if (dev == nullptr) return -1;
+    IDeviceTopology* topo = nullptr;
+    if (FAILED(dev->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(&topo))) || topo == nullptr) {
+        return -1;
+    }
+    int result = -1;
+    IConnector* conn = nullptr;
+    if (SUCCEEDED(topo->GetConnector(0, &conn)) && conn != nullptr) {
+        IConnector* peer = nullptr;
+        if (SUCCEEDED(conn->GetConnectedTo(&peer)) && peer != nullptr) {
+            IKsJackDescription* jack = nullptr;
+            if (SUCCEEDED(peer->QueryInterface(__uuidof(IKsJackDescription),
+                                               reinterpret_cast<void**>(&jack))) && jack != nullptr) {
+                UINT count = 0;
+                if (SUCCEEDED(jack->GetJackCount(&count)) && count > 0) {
+                    bool anyConn = false;
+                    for (UINT i = 0; i < count; ++i) {
+                        KSJACK_DESCRIPTION jd{};
+                        if (SUCCEEDED(jack->GetJackDescription(i, &jd)) && jd.IsConnected) {
+                            anyConn = true;
+                        }
+                    }
+                    result = anyConn ? 1 : 0;
+                }
+                jack->Release();
+            }
+            if (result == -1) {
+                BOOL connected = FALSE;
+                if (SUCCEEDED(peer->IsConnected(&connected))) {
+                    result = connected ? 1 : 0;
+                }
+            }
+            peer->Release();
+        }
+        conn->Release();
+    }
+    topo->Release();
+    return result;
+}
+
+float queryPeakMeter(IMMDevice* dev) {
+    if (dev == nullptr) return 0.0f;
+    IAudioMeterInformation* meter = nullptr;
+    float peak = 0.0f;
+    if (SUCCEEDED(dev->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(&meter))) && meter != nullptr) {
+        meter->GetPeakValue(&peak);
+        meter->Release();
+    }
+    return peak;
+}
+
+// Resolves the currently active Windows render endpoint using live playback, eMultimedia, and eConsole.
+HRESULT resolveSelectedRenderDevice(
+    IMMDeviceEnumerator* enumPtr,
+    IMMDevice** outDevice,
+    std::wstring& outId) {
+    if (outDevice == nullptr) return E_POINTER;
+    *outDevice = nullptr;
+    outId.clear();
+    if (enumPtr == nullptr) return E_POINTER;
+
+    const std::wstring defMM = queryDefaultEndpointIdForRole(enumPtr, eMultimedia);
+    const std::wstring defCon = queryDefaultEndpointIdForRole(enumPtr, eConsole);
+
+    struct Candidate {
+        IMMDevice* dev = nullptr;
+        std::wstring id;
+        bool isMM = false;
+        bool isCon = false;
+        int jack = -1;
+        float peak = 0.0f;
+    };
+    std::vector<Candidate> candidates;
+
+    IMMDeviceCollection* col = nullptr;
+    HRESULT hr = enumPtr->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col);
+    if (SUCCEEDED(hr) && col != nullptr) {
+        UINT count = 0;
+        col->GetCount(&count);
+        candidates.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            IMMDevice* dev = nullptr;
+            if (SUCCEEDED(col->Item(i, &dev)) && dev != nullptr) {
+                Candidate c;
+                c.dev = dev;
+                LPWSTR rawId = nullptr;
+                if (SUCCEEDED(dev->GetId(&rawId)) && rawId != nullptr) {
+                    c.id = rawId;
+                    CoTaskMemFree(rawId);
+                }
+                c.isMM = (!defMM.empty() && c.id == defMM);
+                c.isCon = (!defCon.empty() && c.id == defCon);
+                c.jack = queryJackConnected(dev);
+                c.peak = queryPeakMeter(dev);
+                candidates.push_back(std::move(c));
+            }
+        }
+        col->Release();
+    } else if (isComDisconnectedError(hr)) {
+        return hr;
+    }
+
+    if (candidates.empty()) {
+        return resolveDefaultRenderDevice(enumPtr, outDevice, outId);
+    }
+
+    int chosenIdx = -1;
+    int playingIdx = -1;
+    int playingCount = 0;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].peak > 0.0005f && candidates[i].jack != 0) {
+            playingIdx = static_cast<int>(i);
+            ++playingCount;
+        }
+    }
+    if (playingCount == 1) {
+        chosenIdx = playingIdx;
+    }
+
+    if (chosenIdx < 0) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isMM && candidates[i].jack != 0) {
+                chosenIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (chosenIdx < 0) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isCon && candidates[i].jack != 0) {
+                chosenIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (chosenIdx < 0) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            if (candidates[i].isMM) {
+                chosenIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (chosenIdx < 0) {
+        chosenIdx = 0;
+    }
+
+    *outDevice = candidates[chosenIdx].dev;
+    (*outDevice)->AddRef();
+    outId = candidates[chosenIdx].id;
+
+    for (auto& c : candidates) {
+        if (c.dev != nullptr) {
+            c.dev->Release();
+        }
+    }
+    return S_OK;
 }
 
 } // namespace
@@ -219,7 +399,7 @@ void EndpointMonitor::bindDefaultEndpoint() {
     IAudioEndpointVolume* newVol = nullptr;
 
     if (enumPtr != nullptr) {
-        const HRESULT hr = resolveDefaultRenderDevice(enumPtr, &newDev, id);
+        const HRESULT hr = resolveSelectedRenderDevice(enumPtr, &newDev, id);
         if (SUCCEEDED(hr) && newDev != nullptr) {
             name = queryDeviceFriendlyName(newDev);
             if (!stopping_.load(std::memory_order_acquire) &&
@@ -306,7 +486,7 @@ void EndpointMonitor::pollDefaultEndpoint() {
     float volDb = 0.0f;
     float volScalar = 1.0f;
     IMMDevice* defDev = nullptr;
-    const HRESULT hr = resolveDefaultRenderDevice(enumPtr, &defDev, id);
+    const HRESULT hr = resolveSelectedRenderDevice(enumPtr, &defDev, id);
     enumPtr->Release();
 
     if (isComDisconnectedError(hr)) {
@@ -436,7 +616,7 @@ std::vector<AudioEndpointInfo> EndpointMonitor::listActiveEndpoints() {
     if (enumPtr != nullptr) {
         std::wstring defaultId;
         IMMDevice* defDev = nullptr;
-        if (SUCCEEDED(resolveDefaultRenderDevice(enumPtr, &defDev, defaultId)) && defDev != nullptr) {
+        if (SUCCEEDED(resolveSelectedRenderDevice(enumPtr, &defDev, defaultId)) && defDev != nullptr) {
             defDev->Release();
         }
 

@@ -463,29 +463,6 @@ void HttpWsServer::handleHttpRequest(
         return;
     }
 
-    if (method == "POST" && path == "/api/device/set-default") {
-        json::Value req;
-        if (!json::parse(body, req) || !req.isObject()) {
-            sendHttpResponse(clientSock, 400, "Bad Request", "application/json", "{\"error\":\"Invalid JSON\"}");
-            return;
-        }
-        const std::string devId = req.getString("deviceId");
-        const std::string devName = req.getString("deviceName");
-        if (!undulate::service::EndpointMonitor::setDefaultEndpoint(utf8ToWideStr(devId))) {
-            sendHttpResponse(clientSock, 500, "Internal Server Error", "application/json",
-                             "{\"error\":\"Failed to switch Windows default audio device\"}");
-            return;
-        }
-        if (!devId.empty()) {
-            profiles_.onActiveDeviceChanged(devId, devName);
-        }
-        if (onSyncDeviceRequested_) onSyncDeviceRequested_();
-        notifyUpdate();
-        sendHttpResponse(clientSock, 200, "OK", "application/json; charset=utf-8",
-                         profiles_.buildStateJson().dump(false));
-        return;
-    }
-
     if (method == "POST" && path == "/api/config") {
         json::Value req;
         if (!json::parse(body, req) || !req.isObject()) {

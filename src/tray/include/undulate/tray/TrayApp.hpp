@@ -70,8 +70,6 @@ private:
     std::string lastEndpointName_;
     float lastVolumeDb_ = -999.0f;
     std::vector<std::string> menuProfileIds_;
-    std::vector<std::wstring> menuDeviceIds_;
-    std::vector<std::string> menuDeviceNames_;
 };
 
 } // namespace undulate::tray
