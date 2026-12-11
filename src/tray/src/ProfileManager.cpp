@@ -607,9 +607,39 @@ void ProfileManager::pushActiveConfigToSharedMemory() {
     computedAutoInputGainDb_ = previewEngine_.telemetry().computedAutoInputGainDb;
 
     if (sharedMem_.isOpen()) {
-        undulate::ipc::SharedDspConfig sCfg{};
-        undulate::ipc::fromDspConfig(state.config, sCfg);
-        sharedMem_.writeConfig(sCfg);
+        auto table = std::make_unique<undulate::ipc::SharedConfigTable>();
+        undulate::ipc::fromDspConfig(state.config, table->fallbackConfig);
+
+        auto addSlot = [&](const std::string& devId, const undulate::dsp::DspConfig& cfg) {
+            if (table->slotCount >= undulate::ipc::kMaxSharedEndpoints) return;
+            if (devId.empty() || devId == "default") return;
+            char normGuid[undulate::ipc::kMaxEndpointGuidLen]{};
+            undulate::ipc::extractNormalizedEndpointGuid(devId.c_str(), normGuid, sizeof(normGuid));
+            if (normGuid[0] != '{') return;
+
+            for (uint32_t i = 0; i < table->slotCount; ++i) {
+                if (std::strcmp(table->slots[i].endpointGuid, normGuid) == 0) {
+                    return;
+                }
+            }
+
+            auto& slot = table->slots[table->slotCount];
+            slot.valid = 1;
+            strncpy_s(slot.endpointGuid, normGuid, _TRUNCATE);
+            auto cfgCopy = cfg;
+            cfgCopy.equalLoudness.currentVolumeDb = currentWindowsVolumeDb_;
+            undulate::ipc::fromDspConfig(cfgCopy, slot.config);
+            ++table->slotCount;
+        };
+
+        addSlot(activeDeviceId_, state.config);
+        for (const auto& [devId, devState] : deviceStates_) {
+            if (devId != activeDeviceId_) {
+                addSlot(devId, devState.config);
+            }
+        }
+
+        sharedMem_.writeConfigTable(*table);
     }
 }
 
@@ -651,15 +681,21 @@ void ProfileManager::bypassSharedMemoryForExit() {
     if (!sharedMem_.isOpen()) {
         return;
     }
-    undulate::ipc::SharedDspConfig sCfg{};
-    auto it = deviceStates_.find(activeDeviceId_);
-    if (it != deviceStates_.end()) {
-        undulate::ipc::fromDspConfig(it->second.config, sCfg);
-    } else if (!sharedMem_.readConfig(sCfg)) {
-        undulate::ipc::initializeDefaultSharedConfig(sCfg);
+    auto table = std::make_unique<undulate::ipc::SharedConfigTable>();
+    if (!sharedMem_.readConfigTable(*table)) {
+        auto it = deviceStates_.find(activeDeviceId_);
+        if (it != deviceStates_.end()) {
+            undulate::ipc::fromDspConfig(it->second.config, table->fallbackConfig);
+        } else {
+            undulate::ipc::initializeDefaultSharedConfig(table->fallbackConfig);
+        }
     }
-    sCfg.masterEnabled = 0;
-    sharedMem_.writeConfig(sCfg);
+    table->fallbackConfig.masterEnabled = 0;
+    const uint32_t count = std::min<uint32_t>(table->slotCount, undulate::ipc::kMaxSharedEndpoints);
+    for (uint32_t i = 0; i < count; ++i) {
+        table->slots[i].config.masterEnabled = 0;
+    }
+    sharedMem_.writeConfigTable(*table);
 }
 
 json::Value ProfileManager::dspConfigToJson(const undulate::dsp::DspConfig& cfg) {

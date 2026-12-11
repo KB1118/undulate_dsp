@@ -14,6 +14,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <string>
 
 namespace undulate::apo {
 
@@ -129,6 +131,8 @@ private:
     undulate::ipc::SharedMemoryTransport sharedMem_;
     undulate::ipc::SharedDspConfig sharedCfg_{};
     undulate::ipc::SharedRuntimeInfo sharedRuntime_{};
+    std::unique_ptr<undulate::ipc::SharedConfigTable> scratchTable_;
+    std::string endpointGuid_;
     uint64_t lastConfigSeq_ = 0;
     uint64_t lastRuntimeSeq_ = 0;
     uint64_t totalProcessedFrames_ = 0;

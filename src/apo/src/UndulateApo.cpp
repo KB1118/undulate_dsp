@@ -1,6 +1,7 @@
 #include "undulate/apo/UndulateApo.hpp"
 #include "undulate/apo/AudioMediaTypeImpl.hpp"
 
+#include <mmdeviceapi.h>
 #include <ks.h>
 #include <ksmedia.h>
 
@@ -69,6 +70,11 @@ void UndulateApo::traceLog(const char* fmt, ...) {
 
 namespace {
 
+constexpr PROPERTYKEY kPkeyAudioEndpointGuid = {
+    {0x1DA5D803, 0xD492, 0x4EDD, {0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E}},
+    4
+};
+
 bool isSupportedFloatFormat(const UNCOMPRESSEDAUDIOFORMAT& fmt) noexcept {
     return IsEqualGUID(fmt.guidFormatType, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) &&
            fmt.dwBytesPerSampleContainer == 4 &&
@@ -93,7 +99,8 @@ DWORD defaultChannelMask(DWORD channels) noexcept {
 } // namespace
 
 UndulateApo::UndulateApo(IUnknown* pUnkOuter)
-    : pUnkOuter_(pUnkOuter != nullptr ? pUnkOuter : static_cast<IUnknown*>(&innerUnknown_)) {
+    : pUnkOuter_(pUnkOuter != nullptr ? pUnkOuter : static_cast<IUnknown*>(&innerUnknown_)),
+      scratchTable_(std::make_unique<undulate::ipc::SharedConfigTable>()) {
     g_moduleObjectCount.fetch_add(1, std::memory_order_relaxed);
     stagingConfig_.autoEq.curve.reserve(undulate::ipc::kMaxSharedCurvePoints);
     undulate::ipc::initializeDefaultSharedConfig(sharedCfg_);
@@ -235,6 +242,47 @@ HRESULT STDMETHODCALLTYPE UndulateApo::Initialize(UINT32 cbDataSize, BYTE* pbyDa
             traceLog("Initialize CLSID mismatch cb=%u got=%ls", cbDataSize, gotClsid);
             return APOERR_INVALID_APO_CLSID;
         }
+
+        endpointGuid_.clear();
+        auto setGuidFromWide = [this](const wchar_t* wideStr) {
+            if (!wideStr || wideStr[0] == L'\0') return;
+            char utf8[undulate::ipc::kMaxEndpointStrLen]{};
+            if (WideCharToMultiByte(CP_UTF8, 0, wideStr, -1, utf8, sizeof(utf8), nullptr, nullptr) > 1) {
+                char norm[undulate::ipc::kMaxEndpointGuidLen]{};
+                undulate::ipc::extractNormalizedEndpointGuid(utf8, norm, sizeof(norm));
+                if (norm[0] != '\0') {
+                    endpointGuid_ = norm;
+                }
+            }
+        };
+
+        if (cbDataSize >= sizeof(APOInitSystemEffects)) {
+            const auto* sysFx = reinterpret_cast<const APOInitSystemEffects*>(pbyData);
+            if (sysFx->pAPOEndpointProperties != nullptr) {
+                PROPVARIANT var{};
+                PropVariantInit(&var);
+                if (SUCCEEDED(sysFx->pAPOEndpointProperties->GetValue(kPkeyAudioEndpointGuid, &var)) &&
+                    var.vt == VT_LPWSTR && var.pwszVal != nullptr) {
+                    setGuidFromWide(var.pwszVal);
+                }
+                PropVariantClear(&var);
+            }
+            if (endpointGuid_.empty() && sysFx->pDeviceCollection != nullptr) {
+                UINT devIdx = 0;
+                if (cbDataSize >= sizeof(APOInitSystemEffects2)) {
+                    devIdx = reinterpret_cast<const APOInitSystemEffects2*>(pbyData)->nSoftwareIoDeviceInCollection;
+                }
+                IMMDevice* dev = nullptr;
+                if (SUCCEEDED(sysFx->pDeviceCollection->Item(devIdx, &dev)) && dev != nullptr) {
+                    LPWSTR rawId = nullptr;
+                    if (SUCCEEDED(dev->GetId(&rawId)) && rawId != nullptr) {
+                        setGuidFromWide(rawId);
+                        CoTaskMemFree(rawId);
+                    }
+                    dev->Release();
+                }
+            }
+        }
     }
 
     if (!sharedMem_.isOpen()) {
@@ -333,7 +381,9 @@ void UndulateApo::syncSharedConfigAndVolume() noexcept {
     };
 
     const bool runtimeUpdated = sharedMem_.readRuntimeInfoIfChanged(lastRuntimeSeq_, sharedRuntime_);
-    const bool configUpdated = sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_);
+    const bool configUpdated = (scratchTable_ != nullptr)
+        ? sharedMem_.readConfigForEndpoint(lastConfigSeq_, endpointGuid_.c_str(), sharedCfg_, *scratchTable_)
+        : sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_);
 
     if (configUpdated) {
         undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
@@ -469,17 +519,42 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
     outConn->u32BufferFlags = BUFFER_VALID;
     totalProcessedFrames_ += frameCount;
 
-    const auto dspTel = engine_.telemetry();
-    undulate::ipc::SharedTelemetry tel{};
-    tel.inputPeakDb = dspTel.inputPeakDb;
-    tel.outputPeakDb = dspTel.outputPeakDb;
-    tel.limiterGainReductionDb = dspTel.limiterGainReductionDb;
-    tel.computedAutoInputGainDb = dspTel.computedAutoInputGainDb;
-    tel.sampleRate = dspTel.sampleRate;
-    tel.bufferSize = dspTel.bufferSize;
-    tel.processedFrames = totalProcessedFrames_;
-    tel.active = dspTel.active ? 1 : 0;
-    sharedMem_.writeTelemetry(tel);
+    const bool isValidAudio = (inConn->u32BufferFlags != BUFFER_SILENT);
+    const uint64_t nowMs = GetTickCount64();
+    bool shouldPublishTelemetry = isValidAudio;
+    if (!shouldPublishTelemetry) {
+        char runtimeGuid[undulate::ipc::kMaxEndpointGuidLen]{};
+        undulate::ipc::extractNormalizedEndpointGuid(sharedRuntime_.activeEndpointId, runtimeGuid, sizeof(runtimeGuid));
+        if (endpointGuid_.empty() || (runtimeGuid[0] != '\0' && endpointGuid_ == runtimeGuid)) {
+            shouldPublishTelemetry = true;
+        } else {
+            undulate::ipc::SharedTelemetry curTel{};
+            if (!sharedMem_.readTelemetry(curTel) ||
+                curTel.activeEndpointGuid[0] == '\0' ||
+                endpointGuid_ == curTel.activeEndpointGuid ||
+                (nowMs - curTel.lastAudioTickMs) > 1500) {
+                shouldPublishTelemetry = true;
+            }
+        }
+    }
+
+    if (shouldPublishTelemetry) {
+        const auto dspTel = engine_.telemetry();
+        undulate::ipc::SharedTelemetry tel{};
+        tel.inputPeakDb = dspTel.inputPeakDb;
+        tel.outputPeakDb = dspTel.outputPeakDb;
+        tel.limiterGainReductionDb = dspTel.limiterGainReductionDb;
+        tel.computedAutoInputGainDb = dspTel.computedAutoInputGainDb;
+        tel.sampleRate = dspTel.sampleRate;
+        tel.bufferSize = dspTel.bufferSize;
+        tel.processedFrames = totalProcessedFrames_;
+        tel.lastAudioTickMs = isValidAudio ? nowMs : 0;
+        if (!endpointGuid_.empty()) {
+            strncpy_s(tel.activeEndpointGuid, endpointGuid_.c_str(), _TRUNCATE);
+        }
+        tel.active = dspTel.active ? 1 : 0;
+        sharedMem_.writeTelemetry(tel);
+    }
 }
 
 UINT32 STDMETHODCALLTYPE UndulateApo::CalcInputFrames(UINT32 u32OutputFrameCount) {

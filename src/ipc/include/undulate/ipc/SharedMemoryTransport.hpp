@@ -26,8 +26,12 @@ public:
     const std::wstring& activeMappingName() const noexcept { return activeName_; }
 
     void writeConfig(const SharedDspConfig& cfg);
+    void writeConfigTable(const SharedConfigTable& table);
     bool readConfigIfChanged(uint64_t& lastSeq, SharedDspConfig& out) const noexcept;
+    bool readConfigForEndpoint(uint64_t& lastSeq, const char* endpointGuid,
+                               SharedDspConfig& out, SharedConfigTable& scratch) const noexcept;
     bool readConfig(SharedDspConfig& out) const noexcept;
+    bool readConfigTable(SharedConfigTable& out) const noexcept;
 
     void writeRuntimeInfo(const SharedRuntimeInfo& info);
     bool readRuntimeInfoIfChanged(uint64_t& lastSeq, SharedRuntimeInfo& out) const noexcept;

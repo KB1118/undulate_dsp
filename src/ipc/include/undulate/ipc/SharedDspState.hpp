@@ -5,22 +5,25 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 
 namespace undulate::ipc {
 
 inline constexpr uint64_t kSharedMemoryMagic = 0x554E44554C415445ULL; // "UNDULATE"
-inline constexpr uint32_t kSharedMemoryVersion = 1;
+inline constexpr uint32_t kSharedMemoryVersion = 2;
 inline constexpr size_t kMaxSharedCurvePoints = 256;
 inline constexpr size_t kMaxEndpointStrLen = 128;
+inline constexpr size_t kMaxEndpointGuidLen = 64;
+inline constexpr size_t kMaxSharedEndpoints = 16;
 
 // Unique CLSID for Undulate Audio Processing Object:
 // {9C4B7E2A-8F31-4D62-B9E4-7A1C3F5D2048}
 inline constexpr char kUndulateApoClsidStrA[] = "{9C4B7E2A-8F31-4D62-B9E4-7A1C3F5D2048}";
 inline constexpr wchar_t kUndulateApoClsidStrW[] = L"{9C4B7E2A-8F31-4D62-B9E4-7A1C3F5D2048}";
-inline constexpr wchar_t kDefaultSharedMemoryNameW[] = L"Global\\UndulateDspSharedMemory";
-inline constexpr wchar_t kLocalFallbackSharedMemoryNameW[] = L"Local\\UndulateDspSharedMemory";
+inline constexpr wchar_t kDefaultSharedMemoryNameW[] = L"Global\\UndulateDspSharedMemoryV2";
+inline constexpr wchar_t kLocalFallbackSharedMemoryNameW[] = L"Local\\UndulateDspSharedMemoryV2";
 inline constexpr wchar_t kServiceControlPipeNameW[] = L"\\\\.\\pipe\\UndulateServiceControl";
 
 #pragma pack(push, 8)
@@ -102,8 +105,24 @@ struct SharedTelemetry {
     uint32_t sampleRate;
     uint32_t bufferSize;
     uint64_t processedFrames;
+    uint64_t lastAudioTickMs;
+    char activeEndpointGuid[kMaxEndpointGuidLen];
     uint8_t active;
     uint8_t reserved[7];
+};
+
+struct SharedEndpointConfigSlot {
+    uint8_t valid;
+    uint8_t reserved[7];
+    char endpointGuid[kMaxEndpointGuidLen];
+    SharedDspConfig config;
+};
+
+struct SharedConfigTable {
+    SharedDspConfig fallbackConfig;
+    uint32_t slotCount;
+    uint32_t reserved;
+    SharedEndpointConfigSlot slots[kMaxSharedEndpoints];
 };
 
 struct SharedDspMemory {
@@ -113,7 +132,7 @@ struct SharedDspMemory {
 
     // Sequence lock: odd = writer active, even = consistent snapshot committed.
     std::atomic<uint64_t> configSeq;
-    SharedDspConfig config;
+    SharedConfigTable configTable;
 
     std::atomic<uint64_t> runtimeSeq;
     SharedRuntimeInfo runtime;
@@ -123,6 +142,25 @@ struct SharedDspMemory {
 };
 
 #pragma pack(pop)
+
+inline void extractNormalizedEndpointGuid(const char* idOrGuid, char* outGuid, size_t outCap) noexcept {
+    if (outGuid == nullptr || outCap == 0) return;
+    outGuid[0] = '\0';
+    if (idOrGuid == nullptr || idOrGuid[0] == '\0') return;
+
+    const char* start = idOrGuid;
+    const char* dotBrace = std::strstr(idOrGuid, ".{");
+    if (dotBrace != nullptr) {
+        start = dotBrace + 1;
+    }
+
+    size_t i = 0;
+    while (start[i] != '\0' && i + 1 < outCap) {
+        outGuid[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(start[i])));
+        ++i;
+    }
+    outGuid[i] = '\0';
+}
 
 inline void initializeDefaultSharedConfig(SharedDspConfig& dst) noexcept {
     std::memset(&dst, 0, sizeof(dst));

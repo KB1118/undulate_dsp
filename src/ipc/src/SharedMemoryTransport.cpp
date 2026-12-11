@@ -124,24 +124,29 @@ bool SharedMemoryTransport::openOrCreate(const wchar_t* mappingName, bool create
 
     const DWORD bytes = static_cast<DWORD>(sizeof(SharedDspMemory));
     HANDLE hMap = nullptr;
+    void* mapped = nullptr;
     bool createdNew = false;
     std::wstring chosenName;
 
     auto tryOpenOrCreate = [&](const wchar_t* candidate) -> bool {
-        hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, candidate);
-        if (hMap != nullptr) {
-            createdNew = false;
-            chosenName = candidate;
-            return true;
+        HANDLE candidateHandle = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, candidate);
+        bool candidateCreated = false;
+        if (candidateHandle == nullptr && createIfMissing) {
+            candidateHandle = createSharedMappingWithDacl(candidate, bytes, candidateCreated);
         }
-        if (createIfMissing) {
-            hMap = createSharedMappingWithDacl(candidate, bytes, createdNew);
-            if (hMap != nullptr) {
-                chosenName = candidate;
-                return true;
-            }
+        if (candidateHandle == nullptr) {
+            return false;
         }
-        return false;
+        void* candidateView = MapViewOfFile(candidateHandle, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+        if (candidateView == nullptr) {
+            CloseHandle(candidateHandle);
+            return false;
+        }
+        hMap = candidateHandle;
+        mapped = candidateView;
+        createdNew = candidateCreated;
+        chosenName = candidate;
+        return true;
     };
 
     if (mappingName != nullptr) {
@@ -156,19 +161,14 @@ bool SharedMemoryTransport::openOrCreate(const wchar_t* mappingName, bool create
         }
     }
 
-    void* mapped = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-    if (mapped == nullptr) {
-        CloseHandle(hMap);
-        return false;
-    }
-
     auto* mem = static_cast<SharedDspMemory*>(mapped);
-    if (createdNew || mem->magic != kSharedMemoryMagic || mem->version != kSharedMemoryVersion) {
+    if (createdNew || mem->magic != kSharedMemoryMagic ||
+        mem->version != kSharedMemoryVersion || mem->structSize != sizeof(SharedDspMemory)) {
         std::memset(mem, 0, sizeof(SharedDspMemory));
         mem->magic = kSharedMemoryMagic;
         mem->version = kSharedMemoryVersion;
         mem->structSize = sizeof(SharedDspMemory);
-        initializeDefaultSharedConfig(mem->config);
+        initializeDefaultSharedConfig(mem->configTable.fallbackConfig);
         mem->configSeq.store(2, std::memory_order_release);
         mem->runtimeSeq.store(2, std::memory_order_release);
         mem->telemetrySeq.store(2, std::memory_order_release);
@@ -196,11 +196,46 @@ void SharedMemoryTransport::writeConfig(const SharedDspConfig& cfg) {
     if (view_ == nullptr) {
         return;
     }
-    seqlockWrite(view_->configSeq, view_->config, cfg);
+    auto* scratch = new SharedConfigTable{};
+    scratch->fallbackConfig = cfg;
+    scratch->slotCount = 0;
+    seqlockWrite(view_->configSeq, view_->configTable, *scratch);
+    delete scratch;
+}
+
+void SharedMemoryTransport::writeConfigTable(const SharedConfigTable& table) {
+    if (view_ == nullptr) {
+        return;
+    }
+    seqlockWrite(view_->configSeq, view_->configTable, table);
 }
 
 bool SharedMemoryTransport::readConfigIfChanged(uint64_t& lastSeq, SharedDspConfig& out) const noexcept {
-    if (view_ == nullptr || view_->magic != kSharedMemoryMagic) {
+    if (view_ == nullptr || view_->magic != kSharedMemoryMagic || view_->version != kSharedMemoryVersion) {
+        return false;
+    }
+    const uint64_t seq = view_->configSeq.load(std::memory_order_acquire);
+    if (seq == lastSeq || (seq & 1ULL) != 0ULL) {
+        return false;
+    }
+    auto* scratch = new (std::nothrow) SharedConfigTable{};
+    if (scratch == nullptr) return false;
+    uint64_t committedSeq = 0;
+    const bool ok = seqlockRead(view_->configSeq, view_->configTable, *scratch, committedSeq);
+    if (ok) {
+        lastSeq = committedSeq;
+        out = scratch->fallbackConfig;
+    }
+    delete scratch;
+    return ok;
+}
+
+bool SharedMemoryTransport::readConfigForEndpoint(
+    uint64_t& lastSeq,
+    const char* endpointGuid,
+    SharedDspConfig& out,
+    SharedConfigTable& scratch) const noexcept {
+    if (view_ == nullptr || view_->magic != kSharedMemoryMagic || view_->version != kSharedMemoryVersion) {
         return false;
     }
     const uint64_t seq = view_->configSeq.load(std::memory_order_acquire);
@@ -208,19 +243,49 @@ bool SharedMemoryTransport::readConfigIfChanged(uint64_t& lastSeq, SharedDspConf
         return false;
     }
     uint64_t committedSeq = 0;
-    if (seqlockRead(view_->configSeq, view_->config, out, committedSeq)) {
-        lastSeq = committedSeq;
-        return true;
+    if (!seqlockRead(view_->configSeq, view_->configTable, scratch, committedSeq)) {
+        return false;
     }
-    return false;
+    lastSeq = committedSeq;
+
+    if (endpointGuid != nullptr && endpointGuid[0] != '\0') {
+        char targetGuid[kMaxEndpointGuidLen]{};
+        extractNormalizedEndpointGuid(endpointGuid, targetGuid, sizeof(targetGuid));
+        const uint32_t count = std::min<uint32_t>(scratch.slotCount, kMaxSharedEndpoints);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (scratch.slots[i].valid != 0 &&
+                std::strcmp(scratch.slots[i].endpointGuid, targetGuid) == 0) {
+                out = scratch.slots[i].config;
+                return true;
+            }
+        }
+    }
+
+    out = scratch.fallbackConfig;
+    return true;
 }
 
 bool SharedMemoryTransport::readConfig(SharedDspConfig& out) const noexcept {
-    if (view_ == nullptr || view_->magic != kSharedMemoryMagic) {
+    if (view_ == nullptr || view_->magic != kSharedMemoryMagic || view_->version != kSharedMemoryVersion) {
+        return false;
+    }
+    auto* scratch = new (std::nothrow) SharedConfigTable{};
+    if (scratch == nullptr) return false;
+    uint64_t seq = 0;
+    const bool ok = seqlockRead(view_->configSeq, view_->configTable, *scratch, seq);
+    if (ok) {
+        out = scratch->fallbackConfig;
+    }
+    delete scratch;
+    return ok;
+}
+
+bool SharedMemoryTransport::readConfigTable(SharedConfigTable& out) const noexcept {
+    if (view_ == nullptr || view_->magic != kSharedMemoryMagic || view_->version != kSharedMemoryVersion) {
         return false;
     }
     uint64_t seq = 0;
-    return seqlockRead(view_->configSeq, view_->config, out, seq);
+    return seqlockRead(view_->configSeq, view_->configTable, out, seq);
 }
 
 void SharedMemoryTransport::writeRuntimeInfo(const SharedRuntimeInfo& info) {
