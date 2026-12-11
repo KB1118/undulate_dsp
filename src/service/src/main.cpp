@@ -50,6 +50,46 @@ DWORD WINAPI serviceCtrlHandler(DWORD ctrl, DWORD /*eventType*/, LPVOID /*eventD
     }
 }
 
+void writeOverlappedPipe(HANDLE pipe, const std::string& data) {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD written = 0;
+    if (!WriteFile(pipe, data.data(), static_cast<DWORD>(data.size()), &written, &ov)) {
+        if (GetLastError() == ERROR_IO_PENDING) {
+            WaitForSingleObject(ov.hEvent, 2000);
+            GetOverlappedResult(pipe, &ov, &written, FALSE);
+        }
+    }
+    if (ov.hEvent != nullptr) {
+        CloseHandle(ov.hEvent);
+    }
+}
+
+bool readOverlappedPipe(HANDLE pipe, char* buf, DWORD bufSize, DWORD& outBytes, HANDLE stopEvent) {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    outBytes = 0;
+    BOOL ok = ReadFile(pipe, buf, bufSize, &outBytes, &ov);
+    if (!ok) {
+        if (GetLastError() == ERROR_IO_PENDING) {
+            HANDLE waits[2] = {stopEvent, ov.hEvent};
+            const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 2000);
+            if (wr == WAIT_OBJECT_0 + 1) {
+                ok = GetOverlappedResult(pipe, &ov, &outBytes, FALSE);
+            } else {
+                CancelIoEx(pipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                ok = FALSE;
+            }
+        }
+    }
+    if (ov.hEvent != nullptr) {
+        CloseHandle(ov.hEvent);
+    }
+    return ok != FALSE;
+}
+
 void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent) {
     PSECURITY_DESCRIPTOR pSd = nullptr;
     SECURITY_ATTRIBUTES sa{};
@@ -92,7 +132,8 @@ void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent
                     CloseHandle(pipe);
                     break;
                 }
-                connected = TRUE;
+                DWORD dummyBytes = 0;
+                connected = GetOverlappedResult(pipe, &ov, &dummyBytes, FALSE);
             } else if (err == ERROR_PIPE_CONNECTED) {
                 connected = TRUE;
             }
@@ -102,7 +143,7 @@ void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent
         if (connected) {
             char req[256]{};
             DWORD readBytes = 0;
-            if (ReadFile(pipe, req, sizeof(req) - 1, &readBytes, nullptr) && readBytes > 0) {
+            if (readOverlappedPipe(pipe, req, sizeof(req) - 1, readBytes, stopEvent) && readBytes > 0) {
                 std::string cmd(req, readBytes);
                 std::string reply = "ERR\n";
                 if (cmd.rfind("PING", 0) == 0) {
@@ -118,8 +159,7 @@ void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent
                     }
                     reply = ok ? "OK RESTORED\n" : "ERR RESTORE\n";
                 }
-                DWORD written = 0;
-                WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()), &written, nullptr);
+                writeOverlappedPipe(pipe, reply);
                 FlushFileBuffers(pipe);
             }
             DisconnectNamedPipe(pipe);
@@ -149,7 +189,10 @@ void WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     setServiceState(SERVICE_RUNNING);
     std::thread pipeThread(runPipeServer, monitor, g_stopEvent);
-    while (WaitForSingleObject(g_stopEvent, 1000) == WAIT_TIMEOUT) {
+    while (WaitForSingleObject(g_stopEvent, 350) == WAIT_TIMEOUT) {
+        if (monitor->consumeRescanNeeded()) {
+            monitor->rescanAndHookIfNeeded();
+        }
         monitor->pollDefaultEndpoint();
     }
 

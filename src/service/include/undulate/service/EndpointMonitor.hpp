@@ -46,6 +46,7 @@ public:
 
     std::vector<AudioEndpointInfo> listActiveEndpoints();
     bool rescanAndHookIfNeeded();
+    bool consumeRescanNeeded() noexcept;
     static bool setDefaultEndpoint(const std::wstring& deviceId);
 
     // IUnknown
@@ -66,15 +67,19 @@ public:
 private:
     void bindDefaultEndpoint();
     void unbindVolumeCallback();
+    void recreateEnumerator();
     void publishStateToSharedMemory(const std::wstring& id, const std::wstring& name, float volDb, float volScalar);
 
     std::atomic<ULONG> refCount_{1};
     std::atomic<uint64_t> deviceRevision_{0};
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> rescanNeeded_{false};
     bool autoHookEndpoints_ = false;
     bool publishSharedMemory_ = true;
     bool comInitialized_ = false;
-    bool started_ = false;
+    std::atomic<bool> started_{false};
 
+    std::mutex bindMutex_;
     std::mutex mutex_;
     IMMDeviceEnumerator* enumerator_ = nullptr;
     IMMDevice* defaultDevice_ = nullptr;
