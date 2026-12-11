@@ -87,6 +87,7 @@ public:
     undulate::ipc::SharedTelemetry readTelemetry() const;
     undulate::ipc::SharedRuntimeInfo readRuntimeInfo() const;
     bool ensureGlobalSharedMemorySynced();
+    void bypassSharedMemoryForExit();
 
     json::Value buildStateJson() const;
     json::Value buildCurvePreviewJson() const;

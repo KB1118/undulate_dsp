@@ -57,13 +57,20 @@ TrayApp::~TrayApp() {
     if (monitorThread_.joinable()) {
         monitorThread_.join();
     }
+    removeTrayIcon();
     if (hwnd_ != nullptr) {
-        Shell_NotifyIconW(NIM_DELETE, &nid_);
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
     if (iconActive_ != nullptr) DestroyIcon(iconActive_);
     if (iconBypassed_ != nullptr) DestroyIcon(iconBypassed_);
+}
+
+void TrayApp::removeTrayIcon() {
+    if (trayIconAdded_ && hwnd_ != nullptr) {
+        Shell_NotifyIconW(NIM_DELETE, &nid_);
+        trayIconAdded_ = false;
+    }
 }
 
 HICON TrayApp::createWaveIcon(bool active) const {
@@ -195,6 +202,72 @@ bool TrayApp::ensureServiceRunning(bool allowUacFallback) {
     return running;
 }
 
+bool TrayApp::sendServicePipeCommand(const char* command, std::string* outReply) {
+    if (command == nullptr) return false;
+    if (!WaitNamedPipeW(undulate::ipc::kServiceControlPipeNameW, 600)) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
+    }
+
+    HANDLE pipe = CreateFileW(
+        undulate::ipc::kServiceControlPipeNameW,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+
+    DWORD written = 0;
+    const DWORD len = static_cast<DWORD>(std::strlen(command));
+    BOOL ok = WriteFile(pipe, command, len, &written, nullptr);
+    if (ok && outReply != nullptr) {
+        char buf[256]{};
+        DWORD readBytes = 0;
+        if (ReadFile(pipe, buf, sizeof(buf) - 1, &readBytes, nullptr) && readBytes > 0) {
+            outReply->assign(buf, readBytes);
+        }
+    }
+    CloseHandle(pipe);
+    return ok != FALSE;
+}
+
+void TrayApp::stopServiceGracefully() {
+    // Ask UndulateService to shut down cleanly via control pipe (works without elevation).
+    std::string reply;
+    sendServicePipeCommand("SHUTDOWN\n", &reply);
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, L"UndulateService", SERVICE_QUERY_STATUS | SERVICE_STOP);
+    if (!svc) {
+        svc = OpenServiceW(scm, L"UndulateService", SERVICE_QUERY_STATUS);
+    }
+    if (svc) {
+        SERVICE_STATUS status{};
+        if (QueryServiceStatus(svc, &status) &&
+            status.dwCurrentState != SERVICE_STOPPED &&
+            reply.empty()) {
+            ControlService(svc, SERVICE_CONTROL_STOP, &status);
+        }
+        for (int i = 0; i < 20; ++i) {
+            if (!QueryServiceStatus(svc, &status) || status.dwCurrentState == SERVICE_STOPPED) {
+                break;
+            }
+            Sleep(100);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
 void TrayApp::monitorThreadMain() {
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto* monitor = new undulate::service::EndpointMonitor(false, false);
@@ -204,6 +277,7 @@ void TrayApp::monitorThreadMain() {
     std::string prevName;
     float prevVol = -999.0f;
     uint64_t prevRev = 0;
+    uint64_t lastRescanRev = 0;
     uint32_t tick = 0;
 
     while (!stopMonitor_.load(std::memory_order_acquire)) {
@@ -224,6 +298,21 @@ void TrayApp::monitorThreadMain() {
 
         if (devChanged || volChanged || listChanged || (tick % 8 == 0)) {
             auto eps = monitor->listActiveEndpoints();
+            bool needRescan = false;
+            for (const auto& ep : eps) {
+                if (ep.isDefault && !ep.isHooked) {
+                    needRescan = true;
+                    break;
+                }
+            }
+            if (needRescan && curRev != lastRescanRev) {
+                lastRescanRev = curRev;
+                std::string reply;
+                if (sendServicePipeCommand("RESCAN\n", &reply) && reply.find("MODIFIED") != std::string::npos) {
+                    eps = monitor->listActiveEndpoints();
+                }
+            }
+
             std::lock_guard<std::mutex> lock(snapshotMutex_);
             snapshotEndpoints_ = std::move(eps);
             snapshotDevId_ = idUtf8;
@@ -233,7 +322,7 @@ void TrayApp::monitorThreadMain() {
             prevRev = curRev;
         }
 
-        if ((devChanged || volChanged || listChanged) && hwnd_ != nullptr) {
+        if ((devChanged || volChanged || listChanged) && hwnd_ != nullptr && !stopMonitor_.load(std::memory_order_acquire)) {
             prevId = idUtf8;
             prevName = nameUtf8;
             prevVol = volDb;
@@ -241,7 +330,9 @@ void TrayApp::monitorThreadMain() {
         }
 
         ++tick;
-        Sleep(250);
+        for (int i = 0; i < 5 && !stopMonitor_.load(std::memory_order_acquire); ++i) {
+            Sleep(50);
+        }
     }
 
     monitor->stop();
@@ -281,13 +372,13 @@ bool TrayApp::createAndRun() {
     nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid_.uCallbackMessage = kTrayCallbackMsg;
     updateTrayIcon();
-    Shell_NotifyIconW(NIM_ADD, &nid_);
+    trayIconAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE);
 
     server_.setOnStateChanged([this]() {
-        if (hwnd_) PostMessageW(hwnd_, kMsgStateChanged, 0, 0);
+        if (hwnd_ && !exiting_) PostMessageW(hwnd_, kMsgStateChanged, 0, 0);
     });
     server_.setOnSyncDeviceRequested([this]() {
-        if (hwnd_) PostMessageW(hwnd_, kMsgSyncDevice, 0, 0);
+        if (hwnd_ && !exiting_) PostMessageW(hwnd_, kMsgSyncDevice, 0, 0);
     });
 
     SetTimer(hwnd_, kPollTimerId, 500, nullptr);
@@ -296,6 +387,18 @@ bool TrayApp::createAndRun() {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    // Ensure monitor thread and UndulateService stop cleanly before returning.
+    stopMonitor_.store(true, std::memory_order_release);
+    if (monitorThread_.joinable()) {
+        monitorThread_.join();
+    }
+    stopServiceGracefully();
+    removeTrayIcon();
+    if (hwnd_ != nullptr) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
     }
     return true;
 }
@@ -318,6 +421,7 @@ LRESULT CALLBACK TrayApp::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case kTrayCallbackMsg:
+        if (exiting_) return 0;
         if (lParam == WM_LBUTTONUP || lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
             showContextMenu();
         } else if (lParam == WM_LBUTTONDBLCLK) {
@@ -326,6 +430,7 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case kMsgStateChanged:
+        if (exiting_) return 0;
         if (menuOpen_) {
             pendingUiSync_ = true;
             return 0;
@@ -336,6 +441,7 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
     case kMsgSyncDevice:
     case kMsgSnapshotUpdated:
+        if (exiting_) return 0;
         if (menuOpen_) {
             pendingUiSync_ = true;
             return 0;
@@ -344,6 +450,7 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case WM_TIMER:
+        if (exiting_) return 0;
         if (wParam == kPollTimerId) {
             if (menuOpen_) {
                 pendingUiSync_ = true;
@@ -374,7 +481,13 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             profiles_.updateSettings(s);
             changed = true;
         } else if (cmd == kCmdExit) {
+            exiting_ = true;
+            KillTimer(hwnd, kPollTimerId);
+            removeTrayIcon();
+            profiles_.bypassSharedMemoryForExit();
+            stopMonitor_.store(true, std::memory_order_release);
             PostQuitMessage(0);
+            return 0;
         } else if (cmd == kCmdProfileOff) {
             profiles_.activateProfile("");
             changed = true;

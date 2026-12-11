@@ -641,6 +641,22 @@ bool ProfileManager::ensureGlobalSharedMemorySynced() {
     return false;
 }
 
+void ProfileManager::bypassSharedMemoryForExit() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!sharedMem_.isOpen()) {
+        return;
+    }
+    undulate::ipc::SharedDspConfig sCfg{};
+    auto it = deviceStates_.find(activeDeviceId_);
+    if (it != deviceStates_.end()) {
+        undulate::ipc::fromDspConfig(it->second.config, sCfg);
+    } else if (!sharedMem_.readConfig(sCfg)) {
+        undulate::ipc::initializeDefaultSharedConfig(sCfg);
+    }
+    sCfg.masterEnabled = 0;
+    sharedMem_.writeConfig(sCfg);
+}
+
 json::Value ProfileManager::dspConfigToJson(const undulate::dsp::DspConfig& cfg) {
     json::Object root;
     root["masterEnabled"] = cfg.masterEnabled;

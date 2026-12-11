@@ -158,6 +158,17 @@ void runPipeServer(undulate::service::EndpointMonitor* monitor, HANDLE stopEvent
                         undulate::service::EndpointRegistryHook::restartWindowsAudioService();
                     }
                     reply = ok ? "OK RESTORED\n" : "ERR RESTORE\n";
+                } else if (cmd.rfind("SHUTDOWN", 0) == 0) {
+                    reply = "OK SHUTDOWN\n";
+                    writeOverlappedPipe(pipe, reply);
+                    FlushFileBuffers(pipe);
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                    setServiceState(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+                    if (stopEvent != nullptr) {
+                        SetEvent(stopEvent);
+                    }
+                    break;
                 }
                 writeOverlappedPipe(pipe, reply);
                 FlushFileBuffers(pipe);
@@ -272,7 +283,7 @@ int installWindowsService() {
                                                  0, 0, 0, 0, 0, 0, 0, &authUsersSid)) {
                         EXPLICIT_ACCESSW ea{};
                         ea.grfAccessPermissions = SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG |
-                                                  SERVICE_INTERROGATE | SERVICE_START;
+                                                  SERVICE_INTERROGATE | SERVICE_START | SERVICE_STOP;
                         ea.grfAccessMode = GRANT_ACCESS;
                         ea.grfInheritance = NO_INHERITANCE;
                         ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;

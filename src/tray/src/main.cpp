@@ -8,9 +8,12 @@
 #include <windows.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -42,6 +45,19 @@ std::filesystem::path getAppDataDir() {
     return getExeDirectory() / L"data";
 }
 
+uint16_t readConfiguredPort(const std::filesystem::path& dataDir) {
+    std::ifstream in(dataDir / L"settings.json", std::ios::binary);
+    if (!in) return 48123;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    undulate::tray::json::Value root;
+    if (undulate::tray::json::parse(ss.str(), root) && root.isObject()) {
+        const double p = root.getNumber("port", 48123.0);
+        return static_cast<uint16_t>(std::clamp(p, 1024.0, 65535.0));
+    }
+    return 48123;
+}
+
 volatile bool g_headlessStop = false;
 void onSigInt(int) { g_headlessStop = true; }
 
@@ -53,20 +69,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     const std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";
     const bool headless = (cmdLine.find(L"--headless") != std::wstring::npos);
 
+    const auto exeDir = getExeDirectory();
+    const auto dataDir = getAppDataDir();
+
     HANDLE singleInstanceMutex = nullptr;
     if (!headless) {
         singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\UndulateTraySingleInstance");
         if (GetLastError() == ERROR_ALREADY_EXISTS) {
             // Already running: open existing UI port in browser and exit cleanly.
             if (singleInstanceMutex) CloseHandle(singleInstanceMutex);
-            ShellExecuteW(nullptr, L"open", L"http://127.0.0.1:48123", nullptr, nullptr, SW_SHOWNORMAL);
+            const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(readConfiguredPort(dataDir));
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             CoUninitialize();
             return 0;
         }
     }
 
-    const auto exeDir = getExeDirectory();
-    const auto dataDir = getAppDataDir();
     const auto assetsDir = resolveSubdir(exeDir, L"assets");
     const auto webDir = resolveSubdir(exeDir, L"web");
 

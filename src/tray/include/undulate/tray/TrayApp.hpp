@@ -37,6 +37,9 @@ private:
     void monitorThreadMain();
     bool isServiceRunning() const;
     bool ensureServiceRunning(bool allowUacFallback);
+    static bool sendServicePipeCommand(const char* command, std::string* outReply = nullptr);
+    void stopServiceGracefully();
+    void removeTrayIcon();
     void updateTrayIcon();
     void showContextMenu();
     void syncDeviceAndVolume();
@@ -44,6 +47,8 @@ private:
 
     HWND hwnd_ = nullptr;
     NOTIFYICONDATAW nid_{};
+    bool trayIconAdded_ = false;
+    bool exiting_ = false;
     HICON iconActive_ = nullptr;
     HICON iconBypassed_ = nullptr;
 

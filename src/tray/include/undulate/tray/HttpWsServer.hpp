@@ -3,12 +3,14 @@
 #include "undulate/tray/ProfileManager.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace undulate::tray {
@@ -49,6 +51,8 @@ private:
 
     bool upgradeWebSocket(uintptr_t clientSock, const std::string& headers);
     void webSocketLoop(uintptr_t clientSock);
+    void registerClientSocket(uintptr_t clientSock);
+    void unregisterClientSocket(uintptr_t clientSock);
     void removeWsClient(uintptr_t clientSock);
     bool sendWsText(uintptr_t clientSock, const std::string& message);
 
@@ -61,12 +65,18 @@ private:
     StateChangedCallback onSyncDeviceRequested_;
 
     std::atomic<bool> running_{false};
+    bool wsaInitialized_ = false;
     uintptr_t listenSock_ = ~uintptr_t(0);
     uint16_t boundPort_ = 0;
     std::thread acceptThread_;
 
     std::mutex wsMutex_;
     std::vector<uintptr_t> wsClients_;
+
+    std::mutex clientsMutex_;
+    std::condition_variable clientsCv_;
+    std::unordered_set<uintptr_t> activeSockets_;
+    size_t activeClientThreads_ = 0;
 };
 
 } // namespace undulate::tray

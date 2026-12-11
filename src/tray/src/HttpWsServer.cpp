@@ -8,10 +8,12 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -171,9 +173,12 @@ bool HttpWsServer::start(uint16_t port) {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         return false;
     }
+    wsaInitialized_ = true;
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) {
+        WSACleanup();
+        wsaInitialized_ = false;
         return false;
     }
 
@@ -191,10 +196,14 @@ bool HttpWsServer::start(uint16_t port) {
             addr.sin_port = 0;
             if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
                 closesocket(s);
+                WSACleanup();
+                wsaInitialized_ = false;
                 return false;
             }
         } else {
             closesocket(s);
+            WSACleanup();
+            wsaInitialized_ = false;
             return false;
         }
     }
@@ -207,6 +216,8 @@ bool HttpWsServer::start(uint16_t port) {
 
     if (listen(s, SOMAXCONN) == SOCKET_ERROR) {
         closesocket(s);
+        WSACleanup();
+        wsaInitialized_ = false;
         return false;
     }
 
@@ -226,15 +237,53 @@ void HttpWsServer::stop() {
     }
     {
         std::lock_guard<std::mutex> lock(wsMutex_);
-        for (uintptr_t ws : wsClients_) {
-            closesocket(static_cast<SOCKET>(ws));
-        }
         wsClients_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        for (uintptr_t sock : activeSockets_) {
+            shutdown(static_cast<SOCKET>(sock), SD_BOTH);
+            closesocket(static_cast<SOCKET>(sock));
+        }
+        activeSockets_.clear();
     }
     if (acceptThread_.joinable()) {
         acceptThread_.join();
     }
-    WSACleanup();
+    {
+        std::unique_lock<std::mutex> lock(clientsMutex_);
+        clientsCv_.wait_for(lock, std::chrono::seconds(3), [this]() {
+            return activeClientThreads_ == 0;
+        });
+    }
+    if (wsaInitialized_) {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        if (activeClientThreads_ == 0) {
+            WSACleanup();
+            wsaInitialized_ = false;
+        }
+    }
+}
+
+void HttpWsServer::registerClientSocket(uintptr_t clientSock) {
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    activeSockets_.insert(clientSock);
+    ++activeClientThreads_;
+}
+
+void HttpWsServer::unregisterClientSocket(uintptr_t clientSock) {
+    bool shouldClose = false;
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        shouldClose = (activeSockets_.erase(clientSock) > 0);
+        if (activeClientThreads_ > 0) {
+            --activeClientThreads_;
+        }
+    }
+    if (shouldClose) {
+        closesocket(static_cast<SOCKET>(clientSock));
+    }
+    clientsCv_.notify_all();
 }
 
 void HttpWsServer::acceptLoop() {
@@ -243,11 +292,30 @@ void HttpWsServer::acceptLoop() {
         if (client == INVALID_SOCKET) {
             break;
         }
-        std::thread(&HttpWsServer::handleClient, this, static_cast<uintptr_t>(client)).detach();
+        if (!running_.load(std::memory_order_acquire)) {
+            closesocket(client);
+            break;
+        }
+        const uintptr_t clientSock = static_cast<uintptr_t>(client);
+        registerClientSocket(clientSock);
+        std::thread(&HttpWsServer::handleClient, this, clientSock).detach();
     }
 }
 
 void HttpWsServer::handleClient(uintptr_t clientSock) {
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct ClientCleanup {
+        HttpWsServer* self;
+        uintptr_t sock;
+        HRESULT hrCo;
+        ~ClientCleanup() {
+            self->unregisterClientSocket(sock);
+            if (SUCCEEDED(hrCo)) {
+                CoUninitialize();
+            }
+        }
+    } cleanup{this, clientSock, hrCo};
+
     SOCKET sock = static_cast<SOCKET>(clientSock);
     DWORD timeoutMs = 15000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
@@ -312,8 +380,6 @@ void HttpWsServer::handleClient(uintptr_t clientSock) {
             break;
         }
     }
-
-    closesocket(sock);
 }
 
 void HttpWsServer::sendHttpResponse(
@@ -739,7 +805,6 @@ void HttpWsServer::webSocketLoop(uintptr_t clientSock) {
     }
 
     removeWsClient(clientSock);
-    closesocket(sock);
 }
 
 void HttpWsServer::broadcastState() {
@@ -757,7 +822,7 @@ void HttpWsServer::broadcastState() {
     }
     for (uintptr_t d : dead) {
         wsClients_.erase(std::remove(wsClients_.begin(), wsClients_.end(), d), wsClients_.end());
-        closesocket(static_cast<SOCKET>(d));
+        shutdown(static_cast<SOCKET>(d), SD_BOTH);
     }
 }
 
