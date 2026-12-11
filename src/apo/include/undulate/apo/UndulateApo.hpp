@@ -132,6 +132,7 @@ private:
     uint64_t lastConfigSeq_ = 0;
     uint64_t lastRuntimeSeq_ = 0;
     uint64_t totalProcessedFrames_ = 0;
+    size_t silentTailFramesRemaining_ = 0;
     bool loggedFirstProcess_ = false;
 };
 

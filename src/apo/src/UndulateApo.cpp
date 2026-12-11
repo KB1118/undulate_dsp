@@ -187,6 +187,7 @@ HRESULT STDMETHODCALLTYPE UndulateApo::Reset() {
     if (locked_) {
         engine_.reset();
     }
+    silentTailFramesRemaining_ = 0;
     return S_OK;
 }
 
@@ -392,6 +393,7 @@ HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
     syncSharedConfigAndVolume();
 
     locked_ = true;
+    silentTailFramesRemaining_ = 0;
     loggedFirstProcess_ = false;
     return S_OK;
 }
@@ -401,6 +403,7 @@ HRESULT STDMETHODCALLTYPE UndulateApo::UnlockForProcess() {
         return APOERR_ALREADY_UNLOCKED;
     }
     locked_ = false;
+    silentTailFramesRemaining_ = 0;
     engine_.reset();
     return S_OK;
 }
@@ -437,7 +440,8 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
 
     if (inConn->u32BufferFlags == BUFFER_SILENT) {
         const bool reverbNeedsTail = engine_.config().masterEnabled && engine_.config().reverberation.enabled;
-        if (!reverbNeedsTail) {
+        const bool needsDrain = reverbNeedsTail || engine_.isMasterSmoothing() || (silentTailFramesRemaining_ > 0);
+        if (!needsDrain) {
             if (outBuf != inBuf) {
                 std::memset(outBuf, 0, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
             }
@@ -445,9 +449,18 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
             outConn->u32BufferFlags = BUFFER_SILENT;
             return;
         }
+        if (silentTailFramesRemaining_ > frameCount) {
+            silentTailFramesRemaining_ -= frameCount;
+        } else {
+            silentTailFramesRemaining_ = 0;
+        }
         std::memset(outBuf, 0, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
-    } else if (outBuf != inBuf) {
-        std::memcpy(outBuf, inBuf, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
+    } else {
+        if (outBuf != inBuf) {
+            std::memcpy(outBuf, inBuf, static_cast<size_t>(frameCount) * numChannels_ * sizeof(float));
+        }
+        const size_t autoEqLat = engine_.config().masterEnabled ? engine_.autoEq().latencySamples() : 0;
+        silentTailFramesRemaining_ = (autoEqLat > 0) ? (autoEqLat * 4) : 0;
     }
 
     engine_.processInterleaved(outBuf, frameCount, numChannels_);

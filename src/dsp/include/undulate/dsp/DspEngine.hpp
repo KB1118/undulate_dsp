@@ -38,6 +38,7 @@ public:
     const AutoEqConvolver& autoEq() const noexcept { return autoEq_; }
     const GraphicEqualizer& graphicEq() const noexcept { return graphicEq_; }
     const EqualLoudness& equalLoudness() const noexcept { return equalLoudness_; }
+    bool isMasterSmoothing() const noexcept { return masterMix_.isSmoothing(); }
 
 private:
     double sampleRate_ = 48000.0;

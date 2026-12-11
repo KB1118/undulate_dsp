@@ -66,8 +66,23 @@ void AutoEqConvolver::reset() {
 }
 
 void AutoEqConvolver::setConfig(const AutoEqConfig& config) {
+    const float clampedStrength = std::clamp(config.strength, 0.0f, 1.0f);
+    const bool curveSame =
+        (config_.curve.size() == config.curve.size()) &&
+        std::equal(config_.curve.begin(), config_.curve.end(), config.curve.begin(),
+                   [](const FrequencyGainPoint& a, const FrequencyGainPoint& b) {
+                       return a.frequencyHz == b.frequencyHz && a.gainDb == b.gainDb;
+                   });
+    const bool unchanged =
+        (config_.enabled == config.enabled) &&
+        (std::abs(config_.strength - clampedStrength) <= 1e-6f) &&
+        curveSame;
+    if (unchanged) {
+        return;
+    }
+
     config_.enabled = config.enabled;
-    config_.strength = std::clamp(config.strength, 0.0f, 1.0f);
+    config_.strength = clampedStrength;
     config_.curve.assign(config.curve.begin(), config.curve.end());
     rebuildImpulseResponse();
 }
