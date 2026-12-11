@@ -30,6 +30,7 @@ public:
     bool readConfig(SharedDspConfig& out) const noexcept;
 
     void writeRuntimeInfo(const SharedRuntimeInfo& info);
+    bool readRuntimeInfoIfChanged(uint64_t& lastSeq, SharedRuntimeInfo& out) const noexcept;
     bool readRuntimeInfo(SharedRuntimeInfo& out) const noexcept;
 
     void writeTelemetry(const SharedTelemetry& telemetry);

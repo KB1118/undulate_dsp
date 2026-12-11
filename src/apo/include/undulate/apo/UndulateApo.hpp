@@ -113,6 +113,7 @@ private:
         IAudioMediaType* pOppositeFormat,
         IAudioMediaType* pRequestedFormat,
         IAudioMediaType** ppSupportedFormat) const;
+    void syncSharedConfigAndVolume() noexcept;
 
     InnerUnknown innerUnknown_{this};
     IUnknown* pUnkOuter_ = nullptr;
@@ -127,7 +128,9 @@ private:
     undulate::dsp::DspConfig stagingConfig_;
     undulate::ipc::SharedMemoryTransport sharedMem_;
     undulate::ipc::SharedDspConfig sharedCfg_{};
+    undulate::ipc::SharedRuntimeInfo sharedRuntime_{};
     uint64_t lastConfigSeq_ = 0;
+    uint64_t lastRuntimeSeq_ = 0;
     uint64_t totalProcessedFrames_ = 0;
     bool loggedFirstProcess_ = false;
 };

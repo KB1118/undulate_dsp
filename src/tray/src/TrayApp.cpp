@@ -440,6 +440,34 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case kMsgSyncDevice:
+        if (exiting_) return 0;
+        if (menuOpen_) {
+            pendingUiSync_ = true;
+            return 0;
+        }
+        {
+            // Sync immediately from ProfileManager if Web UI initiated a device switch
+            // so stale snapshotDevId_ does not bounce back to the previous device.
+            const auto cur = profiles_.activeDeviceState();
+            if (!cur.deviceId.empty() && cur.deviceId != "default") {
+                std::lock_guard<std::mutex> lock(snapshotMutex_);
+                snapshotDevId_ = cur.deviceId;
+                if (!cur.deviceName.empty()) {
+                    snapshotDevName_ = cur.deviceName;
+                }
+                const std::wstring wCurId = utf8ToWide(cur.deviceId);
+                for (auto& ep : snapshotEndpoints_) {
+                    ep.isDefault = (ep.id == wCurId);
+                    if (ep.isDefault) {
+                        snapshotVolDb_ = (ep.volumeScalar <= 0.001f) ? -60.0f : ep.volumeDb;
+                    }
+                }
+                snapshotValid_ = true;
+            }
+        }
+        syncDeviceAndVolume();
+        return 0;
+
     case kMsgSnapshotUpdated:
         if (exiting_) return 0;
         if (menuOpen_) {

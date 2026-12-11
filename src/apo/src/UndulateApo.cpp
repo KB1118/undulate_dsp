@@ -324,6 +324,31 @@ HRESULT STDMETHODCALLTYPE UndulateApo::GetInputChannelCount(UINT32* pu32ChannelC
     return S_OK;
 }
 
+void UndulateApo::syncSharedConfigAndVolume() noexcept {
+    const auto computeRuntimeVolumeDb = [this]() noexcept {
+        return (sharedRuntime_.windowsVolumeScalar <= 0.001f)
+            ? -60.0f
+            : std::clamp(sharedRuntime_.windowsVolumeDb, -60.0f, 0.0f);
+    };
+
+    const bool runtimeUpdated = sharedMem_.readRuntimeInfoIfChanged(lastRuntimeSeq_, sharedRuntime_);
+    const bool configUpdated = sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_);
+
+    if (configUpdated) {
+        undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
+        if (sharedRuntime_.serviceRunning != 0) {
+            stagingConfig_.equalLoudness.currentVolumeDb = computeRuntimeVolumeDb();
+        }
+        engine_.setConfig(stagingConfig_);
+    } else if (runtimeUpdated && sharedRuntime_.serviceRunning != 0) {
+        const float mappedDb = computeRuntimeVolumeDb();
+        if (std::abs(stagingConfig_.equalLoudness.currentVolumeDb - mappedDb) > 0.05f) {
+            stagingConfig_.equalLoudness.currentVolumeDb = mappedDb;
+            engine_.updateEqualLoudnessVolume(mappedDb);
+        }
+    }
+}
+
 HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
     UINT32 u32NumInputConnections,
     APO_CONNECTION_DESCRIPTOR** ppInputConnections,
@@ -363,10 +388,8 @@ HRESULT STDMETHODCALLTYPE UndulateApo::LockForProcess(
 
     engine_.prepare(sampleRate_, maxFrameCount_);
     lastConfigSeq_ = 0;
-    if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
-        undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
-        engine_.setConfig(stagingConfig_);
-    }
+    lastRuntimeSeq_ = 0;
+    syncSharedConfigAndVolume();
 
     locked_ = true;
     loggedFirstProcess_ = false;
@@ -397,10 +420,7 @@ void STDMETHODCALLTYPE UndulateApo::APOProcess(
     APO_CONNECTION_PROPERTY* outConn = ppOutputConnections[0];
     const UINT32 frameCount = inConn->u32ValidFrameCount;
 
-    if (sharedMem_.readConfigIfChanged(lastConfigSeq_, sharedCfg_)) {
-        undulate::ipc::toDspConfig(sharedCfg_, stagingConfig_);
-        engine_.setConfig(stagingConfig_);
-    }
+    syncSharedConfigAndVolume();
 
     if (!loggedFirstProcess_) {
         loggedFirstProcess_ = true;

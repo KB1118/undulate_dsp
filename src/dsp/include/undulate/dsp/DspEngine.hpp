@@ -24,6 +24,7 @@ public:
     void reset();
 
     void setConfig(const DspConfig& config);
+    void updateEqualLoudnessVolume(float volumeDb);
     const DspConfig& config() const noexcept { return config_; }
     DspTelemetry telemetry() const noexcept { return telemetry_; }
 

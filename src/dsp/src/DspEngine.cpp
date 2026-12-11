@@ -95,6 +95,16 @@ void DspEngine::setConfig(const DspConfig& config) {
     telemetry_.active = config_.masterEnabled;
 }
 
+void DspEngine::updateEqualLoudnessVolume(float volumeDb) {
+    config_.equalLoudness.currentVolumeDb = volumeDb;
+    equalLoudness_.setConfig(config_.equalLoudness);
+    if (config_.inputGain.enabled && config_.inputGain.automatic) {
+        const double autoGainDb = computeRequiredAutoAttenuationDb();
+        inputGain_.setConfig(config_.inputGain, autoGainDb);
+        telemetry_.computedAutoInputGainDb = inputGain_.activeGainDb();
+    }
+}
+
 void DspEngine::process(float* left, float* right, size_t numFrames) {
     if (numFrames == 0 || left == nullptr || right == nullptr) {
         return;

@@ -275,17 +275,6 @@ void EndpointMonitor::publishStateToSharedMemory(
     info.attachedEndpointCount = hookedCount_;
     info.serviceRunning = 1;
     sharedMem_.writeRuntimeInfo(info);
-
-    // Keep EqualLoudness live Windows volume synchronized in SharedDspConfig
-    undulate::ipc::SharedDspConfig cfg{};
-    if (sharedMem_.readConfig(cfg)) {
-        // Map Windows volume scalar/dB cleanly (-60..0 dB)
-        const float mappedDb = (volScalar <= 0.001f) ? -60.0f : std::clamp(volDb, -60.0f, 0.0f);
-        if (std::abs(cfg.equalLoudnessVolumeDb - mappedDb) > 0.05f) {
-            cfg.equalLoudnessVolumeDb = mappedDb;
-            sharedMem_.writeConfig(cfg);
-        }
-    }
 }
 
 void EndpointMonitor::currentDefaultDevice(

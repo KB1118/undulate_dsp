@@ -510,7 +510,12 @@ void ProfileManager::onActiveDeviceChanged(const std::string& deviceId, const st
     }
 
     if (!settings_.autoSwitchPerDevice) {
-        activeDeviceName_ = deviceName.empty() ? deviceId : deviceName;
+        const std::string resolvedName = deviceName.empty() ? deviceId : deviceName;
+        if (resolvedName != activeDeviceName_) {
+            activeDeviceName_ = resolvedName;
+            deviceStates_[activeDeviceId_].deviceName = resolvedName;
+            saveDeviceStates();
+        }
         return;
     }
 

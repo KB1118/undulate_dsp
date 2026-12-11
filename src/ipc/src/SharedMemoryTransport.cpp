@@ -230,6 +230,22 @@ void SharedMemoryTransport::writeRuntimeInfo(const SharedRuntimeInfo& info) {
     seqlockWrite(view_->runtimeSeq, view_->runtime, info);
 }
 
+bool SharedMemoryTransport::readRuntimeInfoIfChanged(uint64_t& lastSeq, SharedRuntimeInfo& out) const noexcept {
+    if (view_ == nullptr || view_->magic != kSharedMemoryMagic) {
+        return false;
+    }
+    const uint64_t seq = view_->runtimeSeq.load(std::memory_order_acquire);
+    if (seq == lastSeq || (seq & 1ULL) != 0ULL) {
+        return false;
+    }
+    uint64_t committedSeq = 0;
+    if (seqlockRead(view_->runtimeSeq, view_->runtime, out, committedSeq)) {
+        lastSeq = committedSeq;
+        return true;
+    }
+    return false;
+}
+
 bool SharedMemoryTransport::readRuntimeInfo(SharedRuntimeInfo& out) const noexcept {
     if (view_ == nullptr || view_->magic != kSharedMemoryMagic) {
         return false;
