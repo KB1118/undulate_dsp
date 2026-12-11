@@ -1,5 +1,6 @@
 #include <windows.h>
 #include "resource.h"
 
+IDI_UNDULATE_ICON ICON "undulate.ico"
 1 RT_MANIFEST "UndulateSetup.manifest"
 IDR_PAYLOAD_ZIP RCDATA "undulate_payload.zip"

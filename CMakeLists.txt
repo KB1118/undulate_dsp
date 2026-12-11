@@ -61,6 +61,7 @@ if (WIN32)
         src/service/src/EndpointMonitor.cpp
         src/service/src/EndpointRegistryHook.cpp
         src/service/src/main.cpp
+        src/service/UndulateService.rc
     )
     target_include_directories(UndulateService PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/service/include
@@ -101,6 +102,7 @@ if (WIN32)
 
     add_executable(UndulateTray WIN32
         src/tray/src/main.cpp
+        src/tray/UndulateTray.rc
     )
     target_link_libraries(UndulateTray PRIVATE undulate_tray_core)
 endif()

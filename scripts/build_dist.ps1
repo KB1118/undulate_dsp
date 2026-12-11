@@ -42,6 +42,7 @@ Compress-Archive -Path (Join-Path $DistDir "*") -DestinationPath $ZipPayload -Co
 Copy-Item (Join-Path $Root "src\installer\UndulateSetup.manifest") $InstBuildDir -Force
 Copy-Item (Join-Path $Root "src\installer\UndulateSetup.rc") $InstBuildDir -Force
 Copy-Item (Join-Path $Root "src\installer\resource.h") $InstBuildDir -Force
+Copy-Item (Join-Path $Root "assets\undulate.ico") $InstBuildDir -Force
 
 $VcVars = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 $SetupOut = Join-Path $Root "dist\UndulateSetup-x64.exe"

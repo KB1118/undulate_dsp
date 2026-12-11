@@ -1,4 +1,8 @@
-# Undulate
+<p align="center">
+  <img src="assets/undulate-logo.png" alt="Undulate logo" width="96" />
+</p>
+
+<h1 align="center">Undulate</h1>
 
 A clean, system-wide audio equalizer and DSP suite for Windows 10/11 (x64), running quietly from the system tray with a Material 3 web interface.
 

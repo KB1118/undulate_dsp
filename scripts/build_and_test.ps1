@@ -77,6 +77,14 @@ $TrayTestSources = $TrayCoreSources + @(
     "tests\tray\TestTrayBackend.cpp"
 )
 
+function Invoke-MsvcRc($RcPath, $ResOut) {
+    $Cmd = "call `"$VcVars`" >nul && rc.exe /nologo /fo `"$ResOut`" `"$RcPath`""
+    cmd.exe /c $Cmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "RC failed for $RcPath (exit code $LASTEXITCODE)"
+    }
+}
+
 function Invoke-MsvcBuild($ObjDir, $ExtraFlags, $Sources, $Libs) {
     $SrcArgs = ($Sources | ForEach-Object { "`"$_`"" }) -join " "
     $Cmd = "call `"$VcVars`" >nul && cl.exe /nologo /MP /MT /std:c++20 /EHsc /O2 /W4 /WX- /D_UNICODE /DUNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I`"src\dsp\include`" /I`"src\ipc\include`" /I`"src\apo\include`" /I`"src\service\include`" /I`"src\tray\include`" /I`"tests\dsp`" /Fo`"$ObjDir\\`" $ExtraFlags $SrcArgs /link $Libs"
@@ -95,10 +103,12 @@ try {
     Invoke-MsvcBuild "build\apo" "/LD /Fe`"build\apo\UndulateAPO.dll`"" $ApoSources "/DEF:`"src\apo\src\UndulateAPO.def`" ole32.lib uuid.lib advapi32.lib"
 
     Write-Host "3/4 Building UndulateService.exe..."
-    Invoke-MsvcBuild "build\service" "/Fe`"build\service\UndulateService.exe`"" $ServiceSources "ole32.lib uuid.lib advapi32.lib"
+    Invoke-MsvcRc "src\service\UndulateService.rc" "build\service\UndulateService.res"
+    Invoke-MsvcBuild "build\service" "/Fe`"build\service\UndulateService.exe`"" $ServiceSources "`"build\service\UndulateService.res`" ole32.lib uuid.lib advapi32.lib"
 
     Write-Host "4/6 Building UndulateTray.exe..."
-    Invoke-MsvcBuild "build\tray" "/Fe`"build\tray\UndulateTray.exe`"" $TrayAppSources "/SUBSYSTEM:WINDOWS ws2_32.lib winhttp.lib bcrypt.lib shell32.lib user32.lib gdi32.lib ole32.lib uuid.lib advapi32.lib"
+    Invoke-MsvcRc "src\tray\UndulateTray.rc" "build\tray\UndulateTray.res"
+    Invoke-MsvcBuild "build\tray" "/Fe`"build\tray\UndulateTray.exe`"" $TrayAppSources "`"build\tray\UndulateTray.res`" /SUBSYSTEM:WINDOWS ws2_32.lib winhttp.lib bcrypt.lib shell32.lib user32.lib gdi32.lib ole32.lib uuid.lib advapi32.lib"
 
     Write-Host "5/6 Building Undulate APO & IPC integration tests..."
     Invoke-MsvcBuild "build\tests" "/Fe`"build\tests\undulate_apo_tests.exe`"" $ApoTestSources "ole32.lib uuid.lib advapi32.lib"
