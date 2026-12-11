@@ -42,6 +42,7 @@ public:
     // Polls current default render device & volume (safety fallback if OS misses callback).
     void pollDefaultEndpoint();
     void currentDefaultDevice(std::wstring& outId, std::wstring& outName, float& outVolDb, float& outVolScalar);
+    uint64_t deviceRevision() const noexcept { return deviceRevision_.load(std::memory_order_acquire); }
 
     std::vector<AudioEndpointInfo> listActiveEndpoints();
     bool rescanAndHookIfNeeded();
@@ -68,6 +69,7 @@ private:
     void publishStateToSharedMemory(const std::wstring& id, const std::wstring& name, float volDb, float volScalar);
 
     std::atomic<ULONG> refCount_{1};
+    std::atomic<uint64_t> deviceRevision_{0};
     bool autoHookEndpoints_ = false;
     bool publishSharedMemory_ = true;
     bool comInitialized_ = false;

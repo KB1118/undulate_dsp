@@ -163,6 +163,10 @@ UNDULATE_TEST(ProfileManagerPerDevicePersistenceAndSharedMem) {
         EXPECT_TRUE(pm.activeConfig().autoEq.enabled);
         EXPECT_FALSE(pm.activeConfig().bassTuner.enabled);
 
+        // Self-heal device friendly name even when device ID stays the same
+        pm.onActiveDeviceChanged("dev_headphones", "Headphones Updated");
+        EXPECT_TRUE(pm.activeDeviceState().deviceName == "Headphones Updated");
+
         // Custom GEQ preset
         pm.saveCustomGeqPreset({"My Warm Curve", {2.0f, 1.5f, 1.0f, 0.0f, 0.0f, -0.5f, -1.0f, -1.5f, -2.0f}});
         EXPECT_TRUE(pm.listCustomGeqPresets().size() == 1);

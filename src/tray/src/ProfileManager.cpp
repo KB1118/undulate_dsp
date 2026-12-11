@@ -501,9 +501,10 @@ void ProfileManager::saveDeviceStates() const {
 void ProfileManager::onActiveDeviceChanged(const std::string& deviceId, const std::string& deviceName) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (deviceId.empty() || deviceId == activeDeviceId_) {
-        if (!deviceName.empty()) {
+        if (!deviceName.empty() && deviceName != activeDeviceName_) {
             activeDeviceName_ = deviceName;
             deviceStates_[activeDeviceId_].deviceName = deviceName;
+            saveDeviceStates();
         }
         return;
     }

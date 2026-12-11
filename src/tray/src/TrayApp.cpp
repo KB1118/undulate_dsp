@@ -201,7 +201,9 @@ void TrayApp::monitorThreadMain() {
     monitor->start();
 
     std::string prevId;
+    std::string prevName;
     float prevVol = -999.0f;
+    uint64_t prevRev = 0;
     uint32_t tick = 0;
 
     while (!stopMonitor_.load(std::memory_order_acquire)) {
@@ -213,12 +215,14 @@ void TrayApp::monitorThreadMain() {
         monitor->currentDefaultDevice(wId, wName, volDb, scalar);
         if (scalar <= 0.001f) volDb = -60.0f;
 
+        const uint64_t curRev = monitor->deviceRevision();
         const std::string idUtf8 = wideToUtf8(wId);
         const std::string nameUtf8 = wideToUtf8(wName);
-        const bool devChanged = (idUtf8 != prevId);
+        const bool devChanged = (idUtf8 != prevId) || (nameUtf8 != prevName);
         const bool volChanged = (std::abs(volDb - prevVol) > 0.2f);
+        const bool listChanged = (curRev != prevRev);
 
-        if (devChanged || volChanged || (tick % 8 == 0)) {
+        if (devChanged || volChanged || listChanged || (tick % 8 == 0)) {
             auto eps = monitor->listActiveEndpoints();
             std::lock_guard<std::mutex> lock(snapshotMutex_);
             snapshotEndpoints_ = std::move(eps);
@@ -226,10 +230,12 @@ void TrayApp::monitorThreadMain() {
             snapshotDevName_ = nameUtf8;
             snapshotVolDb_ = volDb;
             snapshotValid_ = true;
+            prevRev = curRev;
         }
 
-        if ((devChanged || volChanged) && hwnd_ != nullptr) {
+        if ((devChanged || volChanged || listChanged) && hwnd_ != nullptr) {
             prevId = idUtf8;
+            prevName = nameUtf8;
             prevVol = volDb;
             PostMessageW(hwnd_, kMsgSnapshotUpdated, 0, 0);
         }
@@ -376,12 +382,22 @@ LRESULT TrayApp::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             profiles_.activateProfile(menuProfileIds_[cmd - kCmdProfileBase]);
             changed = true;
         } else if (cmd >= kCmdDeviceBase && cmd < kCmdDeviceBase + menuDeviceIds_.size()) {
-            const std::wstring& devId = menuDeviceIds_[cmd - kCmdDeviceBase];
+            const size_t idx = cmd - kCmdDeviceBase;
+            const std::wstring devId = menuDeviceIds_[idx];
+            const std::string devName = (idx < menuDeviceNames_.size()) ? menuDeviceNames_[idx] : std::string{};
             if (undulate::service::EndpointMonitor::setDefaultEndpoint(devId)) {
                 Sleep(60);
-                // Snapshot thread will push update; also sync immediately if available.
                 std::lock_guard<std::mutex> lock(snapshotMutex_);
                 snapshotDevId_ = wideToUtf8(devId);
+                if (!devName.empty()) {
+                    snapshotDevName_ = devName;
+                }
+                for (auto& ep : snapshotEndpoints_) {
+                    ep.isDefault = (ep.id == devId);
+                    if (ep.isDefault) {
+                        snapshotVolDb_ = (ep.volumeScalar <= 0.001f) ? -60.0f : ep.volumeDb;
+                    }
+                }
             }
             syncDeviceAndVolume();
         } else if (cmd >= kCmdQuickToggleBase && cmd < kCmdQuickToggleBase + 9) {
@@ -454,8 +470,11 @@ void TrayApp::syncDeviceAndVolume() {
 
     if (!devId.empty()) {
         bool shouldBroadcast = false;
-        if (devId != lastEndpointId_) {
+        if (devId != lastEndpointId_ || (!devName.empty() && devName != lastEndpointName_)) {
             lastEndpointId_ = devId;
+            if (!devName.empty()) {
+                lastEndpointName_ = devName;
+            }
             profiles_.onActiveDeviceChanged(devId, devName);
             updateTrayIcon();
             Shell_NotifyIconW(NIM_MODIFY, &nid_);
@@ -493,9 +512,11 @@ void TrayApp::showContextMenu() {
     HMENU togglesSub = CreatePopupMenu();
 
     menuDeviceIds_.clear();
+    menuDeviceNames_.clear();
     for (size_t i = 0; i < endpoints.size() && i < 64; ++i) {
         const auto& ep = endpoints[i];
         menuDeviceIds_.push_back(ep.id);
+        menuDeviceNames_.push_back(wideToUtf8(ep.friendlyName));
         const std::wstring label = ep.friendlyName + (ep.isHooked ? L"" : L" (unhooked)");
         AppendMenuW(deviceSub, MF_STRING | (ep.isDefault ? MF_CHECKED : 0),
                     kCmdDeviceBase + static_cast<UINT>(i), label.c_str());

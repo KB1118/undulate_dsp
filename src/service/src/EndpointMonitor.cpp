@@ -143,6 +143,7 @@ void EndpointMonitor::bindDefaultEndpoint() {
     }
 
     publishStateToSharedMemory(id, name, volDb, volScalar);
+    deviceRevision_.fetch_add(1, std::memory_order_release);
 }
 
 void EndpointMonitor::publishStateToSharedMemory(
@@ -388,6 +389,7 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceStateChanged(LPCWSTR /*pwstrD
         rescanAndHookIfNeeded();
     }
     bindDefaultEndpoint();
+    deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
 
@@ -395,11 +397,13 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceAdded(LPCWSTR /*pwstrDeviceId
     if (autoHookEndpoints_) {
         rescanAndHookIfNeeded();
     }
+    deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) {
     bindDefaultEndpoint();
+    deviceRevision_.fetch_add(1, std::memory_order_release);
     return S_OK;
 }
 
@@ -407,6 +411,7 @@ HRESULT STDMETHODCALLTYPE EndpointMonitor::OnDefaultDeviceChanged(
     EDataFlow flow, ERole role, LPCWSTR /*pwstrDefaultDeviceId*/) {
     if (flow == eRender && (role == eConsole || role == eMultimedia)) {
         bindDefaultEndpoint();
+        deviceRevision_.fetch_add(1, std::memory_order_release);
     }
     return S_OK;
 }
