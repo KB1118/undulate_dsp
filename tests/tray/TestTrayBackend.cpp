@@ -16,6 +16,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -338,5 +339,50 @@ UNDULATE_TEST(HttpWsServerStopUnblocksKeepAliveSockets) {
     EXPECT_TRUE(elapsedMs < 2000);
 
     closesocket(sock);
+    std::filesystem::remove_all(testDir, ec);
+}
+
+UNDULATE_TEST(ProfileManagerPopulatesPerEndpointConfigTableAndBypassClearsAll) {
+    const auto testDir = std::filesystem::temp_directory_path() / "undulate_test_ep_table";
+    std::error_code ec;
+    std::filesystem::remove_all(testDir, ec);
+
+    ProfileManager pm;
+    EXPECT_TRUE(pm.initialize(testDir, "assets", L"Local\\UndulateEpTableTestMem"));
+
+    const std::string ep1 = "{0.0.0.00000000}.{11111111-2222-3333-4444-555566667777}";
+    const std::string ep2 = "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+
+    pm.onActiveDeviceChanged(ep1, "Speakers");
+    auto cfg1 = pm.activeConfig();
+    cfg1.bassTuner.enabled = true;
+    pm.updateActiveConfig(cfg1);
+
+    pm.onActiveDeviceChanged(ep2, "Headphones");
+    auto cfg2 = pm.activeConfig();
+    cfg2.virtualizer.enabled = true;
+    pm.updateActiveConfig(cfg2);
+
+    undulate::ipc::SharedMemoryTransport reader;
+    EXPECT_TRUE(reader.openOrCreate(L"Local\\UndulateEpTableTestMem", false));
+    auto table = std::make_unique<undulate::ipc::SharedConfigTable>();
+    EXPECT_TRUE(reader.readConfigTable(*table));
+    EXPECT_TRUE(table->slotCount == 2);
+
+    auto scratch = std::make_unique<undulate::ipc::SharedConfigTable>();
+    uint64_t s1 = 0, s2 = 0;
+    undulate::ipc::SharedDspConfig out1{}, out2{};
+    EXPECT_TRUE(reader.readConfigForEndpoint(s1, ep1.c_str(), out1, *scratch));
+    EXPECT_TRUE(reader.readConfigForEndpoint(s2, ep2.c_str(), out2, *scratch));
+    EXPECT_TRUE(out1.bassTunerEnabled == 1 && out1.virtualizerEnabled == 0);
+    EXPECT_TRUE(out2.virtualizerEnabled == 1 && out2.bassTunerEnabled == 0);
+
+    pm.bypassSharedMemoryForExit();
+    EXPECT_TRUE(reader.readConfigTable(*table));
+    EXPECT_TRUE(table->fallbackConfig.masterEnabled == 0);
+    for (uint32_t i = 0; i < table->slotCount; ++i) {
+        EXPECT_TRUE(table->slots[i].config.masterEnabled == 0);
+    }
+
     std::filesystem::remove_all(testDir, ec);
 }

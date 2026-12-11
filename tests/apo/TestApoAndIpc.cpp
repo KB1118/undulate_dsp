@@ -12,13 +12,16 @@
 #endif
 #include <windows.h>
 #include <audiomediatype.h>
+#include <mmdeviceapi.h>
 #include <ks.h>
 #include <ksmedia.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -351,4 +354,205 @@ UNDULATE_TEST(SharedMemoryRuntimeVolumeSyncWithoutClobberingConfig) {
     SharedDspConfig outCfg{};
     EXPECT_TRUE(reader.readConfig(outCfg));
     EXPECT_NEAR(outCfg.equalLoudnessVolumeDb, -15.0f, 1e-4);
+}
+
+UNDULATE_TEST(SharedConfigTablePerEndpointRouting) {
+    SharedMemoryTransport writer;
+    SharedMemoryTransport reader;
+    EXPECT_TRUE(writer.openOrCreate(L"Local\\UndulateEndpointTableTestMem", true));
+    EXPECT_TRUE(reader.openOrCreate(L"Local\\UndulateEndpointTableTestMem", false));
+
+    auto table = std::make_unique<SharedConfigTable>();
+    initializeDefaultSharedConfig(table->fallbackConfig);
+    table->fallbackConfig.channelBalanceEnabled = 0;
+
+    table->slotCount = 2;
+    table->slots[0].valid = 1;
+    strcpy_s(table->slots[0].endpointGuid, "{11111111-1111-1111-1111-111111111111}");
+    initializeDefaultSharedConfig(table->slots[0].config);
+    table->slots[0].config.channelBalanceEnabled = 1;
+    table->slots[0].config.channelRightGainDb = -6.0f;
+
+    table->slots[1].valid = 1;
+    strcpy_s(table->slots[1].endpointGuid, "{22222222-2222-2222-2222-222222222222}");
+    initializeDefaultSharedConfig(table->slots[1].config);
+    table->slots[1].config.bassTunerEnabled = 1;
+
+    writer.writeConfigTable(*table);
+
+    auto scratch = std::make_unique<SharedConfigTable>();
+    uint64_t seq1 = 0, seq2 = 0, seq3 = 0;
+    SharedDspConfig cfg1{}, cfg2{}, cfgFallback{};
+
+    // Case-insensitive + full WASAPI ID matching
+    EXPECT_TRUE(reader.readConfigForEndpoint(
+        seq1, "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}", cfg1, *scratch));
+    EXPECT_TRUE(cfg1.channelBalanceEnabled == 1);
+    EXPECT_NEAR(cfg1.channelRightGainDb, -6.0f, 1e-5);
+
+    EXPECT_TRUE(reader.readConfigForEndpoint(
+        seq2, "{22222222-2222-2222-2222-222222222222}", cfg2, *scratch));
+    EXPECT_TRUE(cfg2.bassTunerEnabled == 1);
+    EXPECT_TRUE(cfg2.channelBalanceEnabled == 0);
+
+    EXPECT_TRUE(reader.readConfigForEndpoint(
+        seq3, "{99999999-9999-9999-9999-999999999999}", cfgFallback, *scratch));
+    EXPECT_TRUE(cfgFallback.channelBalanceEnabled == 0);
+    EXPECT_TRUE(cfgFallback.bassTunerEnabled == 0);
+}
+
+UNDULATE_TEST(ApoInitializeBindsToEndpointPropertiesAndRoutesPerEndpoint) {
+    static constexpr PROPERTYKEY kPkeyEndpointGuid = {
+        {0x1DA5D803, 0xD492, 0x4EDD, {0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E}},
+        4
+    };
+    struct MockEndpointPropertyStore final : public IPropertyStore {
+        std::wstring guidStr;
+        std::atomic<ULONG> refs{1};
+        explicit MockEndpointPropertyStore(std::wstring g) : guidStr(std::move(g)) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IPropertyStore))) {
+                *ppv = static_cast<IPropertyStore*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1) + 1; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const ULONG n = refs.fetch_sub(1) - 1;
+            if (n == 0) delete this;
+            return n;
+        }
+        HRESULT STDMETHODCALLTYPE GetCount(DWORD* cProps) override {
+            if (cProps) *cProps = 1;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetAt(DWORD, PROPERTYKEY* pkey) override {
+            if (pkey) *pkey = kPkeyEndpointGuid;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetValue(REFPROPERTYKEY key, PROPVARIANT* pv) override {
+            if (!pv) return E_POINTER;
+            PropVariantInit(pv);
+            if (key.fmtid == kPkeyEndpointGuid.fmtid && key.pid == kPkeyEndpointGuid.pid) {
+                pv->vt = VT_LPWSTR;
+                const size_t bytes = (guidStr.size() + 1) * sizeof(wchar_t);
+                pv->pwszVal = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
+                std::memcpy(pv->pwszVal, guidStr.c_str(), bytes);
+                return S_OK;
+            }
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE SetValue(REFPROPERTYKEY, REFPROPVARIANT) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE Commit() override { return S_OK; }
+    };
+
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    SharedMemoryTransport ctrl;
+    EXPECT_TRUE(ctrl.openOrCreate(nullptr, true));
+
+    auto table = std::make_unique<SharedConfigTable>();
+    initializeDefaultSharedConfig(table->fallbackConfig);
+    table->slotCount = 2;
+
+    table->slots[0].valid = 1;
+    strcpy_s(table->slots[0].endpointGuid, "{aaaa1111-2222-3333-4444-555566667777}");
+    initializeDefaultSharedConfig(table->slots[0].config);
+    table->slots[0].config.channelBalanceEnabled = 1;
+    table->slots[0].config.channelRightGainDb = -12.0f;
+
+    table->slots[1].valid = 1;
+    strcpy_s(table->slots[1].endpointGuid, "{bbbb1111-2222-3333-4444-555566667777}");
+    initializeDefaultSharedConfig(table->slots[1].config);
+    table->slots[1].config.channelBalanceEnabled = 1;
+    table->slots[1].config.channelLeftGainDb = -12.0f;
+    ctrl.writeConfigTable(*table);
+
+    HMODULE dll = LoadLibraryW(L"build\\apo\\UndulateAPO.dll");
+    EXPECT_TRUE(dll != nullptr);
+    using FnGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+    auto pGetClassObj = reinterpret_cast<FnGetClassObject>(GetProcAddress(dll, "DllGetClassObject"));
+    EXPECT_TRUE(pGetClassObj != nullptr);
+
+    {
+        IClassFactory* factory = nullptr;
+        EXPECT_TRUE(SUCCEEDED(pGetClassObj(undulate::apo::CLSID_UndulateAPO, __uuidof(IClassFactory),
+                                           reinterpret_cast<void**>(&factory))));
+
+        auto createAndInitApo = [&](const wchar_t* epGuid,
+                                    IAudioProcessingObject** outApo,
+                                    IAudioProcessingObjectRT** outRt,
+                                    IAudioProcessingObjectConfiguration** outCfg,
+                                    IAudioMediaType* fmt) {
+            EXPECT_TRUE(SUCCEEDED(factory->CreateInstance(nullptr, __uuidof(IAudioProcessingObject),
+                                                          reinterpret_cast<void**>(outApo))));
+            EXPECT_TRUE(SUCCEEDED((*outApo)->QueryInterface(__uuidof(IAudioProcessingObjectRT), reinterpret_cast<void**>(outRt))));
+            EXPECT_TRUE(SUCCEEDED((*outApo)->QueryInterface(__uuidof(IAudioProcessingObjectConfiguration), reinterpret_cast<void**>(outCfg))));
+
+            auto* props = new MockEndpointPropertyStore(epGuid);
+            APOInitSystemEffects2 initStruct{};
+            initStruct.APOInit.cbSize = sizeof(APOInitSystemEffects2);
+            initStruct.APOInit.clsid = undulate::apo::CLSID_UndulateAPO;
+            initStruct.pAPOEndpointProperties = props;
+            EXPECT_TRUE(SUCCEEDED((*outApo)->Initialize(sizeof(initStruct), reinterpret_cast<BYTE*>(&initStruct))));
+            props->Release();
+
+            APO_CONNECTION_DESCRIPTOR desc{};
+            desc.Type = APO_CONNECTION_BUFFER_TYPE_EXTERNAL;
+            desc.u32MaxFrameCount = 512;
+            desc.pFormat = fmt;
+            desc.u32Signature = APO_CONNECTION_DESCRIPTOR_SIGNATURE;
+            APO_CONNECTION_DESCRIPTOR* ptrs[1] = {&desc};
+            EXPECT_TRUE(SUCCEEDED((*outCfg)->LockForProcess(1, ptrs, 1, ptrs)));
+        };
+
+        UNCOMPRESSEDAUDIOFORMAT fltFmt{};
+        fltFmt.guidFormatType = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        fltFmt.dwSamplesPerFrame = 2;
+        fltFmt.dwBytesPerSampleContainer = 4;
+        fltFmt.dwValidBitsPerSample = 32;
+        fltFmt.fFramesPerSecond = 48000.0f;
+        fltFmt.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
+        IAudioMediaType* fmt = nullptr;
+        EXPECT_TRUE(SUCCEEDED(undulate::apo::AudioMediaTypeImpl::create(fltFmt, &fmt)));
+
+        IAudioProcessingObject *apoA = nullptr, *apoB = nullptr;
+        IAudioProcessingObjectRT *rtA = nullptr, *rtB = nullptr;
+        IAudioProcessingObjectConfiguration *cfgA = nullptr, *cfgB = nullptr;
+        createAndInitApo(L"{AAAA1111-2222-3333-4444-555566667777}", &apoA, &rtA, &cfgA, fmt);
+        createAndInitApo(L"{BBBB1111-2222-3333-4444-555566667777}", &apoB, &rtB, &cfgB, fmt);
+        factory->Release();
+
+        constexpr UINT32 frames = 480;
+        std::vector<float> bufA(frames * 2, 0.5f), bufB(frames * 2, 0.5f);
+        for (int blk = 0; blk < 6; ++blk) {
+            std::fill(bufA.begin(), bufA.end(), 0.5f);
+            std::fill(bufB.begin(), bufB.end(), 0.5f);
+            APO_CONNECTION_PROPERTY pA{reinterpret_cast<UINT_PTR>(bufA.data()), frames, BUFFER_VALID, APO_CONNECTION_PROPERTY_SIGNATURE};
+            APO_CONNECTION_PROPERTY pB{reinterpret_cast<UINT_PTR>(bufB.data()), frames, BUFFER_VALID, APO_CONNECTION_PROPERTY_SIGNATURE};
+            APO_CONNECTION_PROPERTY* ptrA[1] = {&pA};
+            APO_CONNECTION_PROPERTY* ptrB[1] = {&pB};
+            rtA->APOProcess(1, ptrA, 1, ptrA);
+            rtB->APOProcess(1, ptrB, 1, ptrB);
+        }
+
+        // Endpoint A attenuated Right channel (-12 dB); Endpoint B attenuated Left channel (-12 dB)
+        EXPECT_TRUE(bufA[(frames - 1) * 2] > 0.45f);
+        EXPECT_TRUE(bufA[(frames - 1) * 2 + 1] < 0.20f);
+        EXPECT_TRUE(bufB[(frames - 1) * 2] < 0.20f);
+        EXPECT_TRUE(bufB[(frames - 1) * 2 + 1] > 0.45f);
+
+        cfgA->UnlockForProcess();
+        cfgB->UnlockForProcess();
+        fmt->Release();
+        cfgA->Release(); rtA->Release(); apoA->Release();
+        cfgB->Release(); rtB->Release(); apoB->Release();
+    }
+
+    FreeLibrary(dll);
+    CoUninitialize();
 }

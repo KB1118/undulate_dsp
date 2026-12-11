@@ -70,8 +70,8 @@ Key architectural boundaries:
 - `src/dsp/include/undulate/dsp/DspEngine.hpp` & `src/dsp/src/DspEngine.cpp` — Top-level `DspEngine` orchestrating prepare/reset/config/volume updates, auto-attenuation computation, chunked processing, and mono/stereo/multichannel interleaved routing.
 
 ### `src/ipc/` — Shared Memory IPC (`undulate_ipc`)
-- `src/ipc/include/undulate/ipc/SharedDspState.hpp` — Shared constants (`kSharedMemoryMagic`, `kSharedMemoryVersion`, `kMaxSharedCurvePoints = 256`, `kMaxEndpointStrLen = 128`, `kUndulateApoClsidStrA/W`, `kDefaultSharedMemoryNameW`, `kLocalFallbackSharedMemoryNameW`, `kServiceControlPipeNameW`), `#pragma pack(push, 8)` POD structs (`SharedCurvePoint`, `SharedDspConfig`, `SharedRuntimeInfo`, `SharedTelemetry`, `SharedDspMemory`), `initializeDefaultSharedConfig`, `fromDspConfig`, `toDspConfig`.
-- `src/ipc/include/undulate/ipc/SharedMemoryTransport.hpp` & `src/ipc/src/SharedMemoryTransport.cpp` — Cross-process `CreateFileMappingW`/`OpenFileMappingW` wrapper with custom SDDL + `NT SERVICE\Audiosrv` DACL and seqlock read/write primitives.
+- `src/ipc/include/undulate/ipc/SharedDspState.hpp` — Shared constants (`kSharedMemoryMagic`, `kSharedMemoryVersion = 2`, `kMaxSharedCurvePoints = 256`, `kMaxEndpointStrLen = 128`, `kMaxEndpointGuidLen = 64`, `kMaxSharedEndpoints = 16`, `kUndulateApoClsidStrA/W`, `kDefaultSharedMemoryNameW`, `kLocalFallbackSharedMemoryNameW`, `kServiceControlPipeNameW`), `#pragma pack(push, 8)` POD structs (`SharedCurvePoint`, `SharedDspConfig`, `SharedEndpointConfigSlot`, `SharedConfigTable`, `SharedRuntimeInfo`, `SharedTelemetry`, `SharedDspMemory`), `extractNormalizedEndpointGuid`, `initializeDefaultSharedConfig`, `fromDspConfig`, `toDspConfig`.
+- `src/ipc/include/undulate/ipc/SharedMemoryTransport.hpp` & `src/ipc/src/SharedMemoryTransport.cpp` — Cross-process `CreateFileMappingW`/`OpenFileMappingW` wrapper with custom SDDL + `NT SERVICE\Audiosrv` DACL and seqlock read/write primitives (`writeConfigTable`, `readConfigForEndpoint`, etc.).
 
 ### `src/apo/` — Windows Audio Processing Object (`UndulateAPO.dll`)
 - `src/apo/include/undulate/apo/AudioMediaTypeImpl.hpp` — Pure C++20 `IAudioMediaType` COM implementation (avoids ATL / `audiomediatypecrt.lib`).
@@ -108,10 +108,11 @@ Key architectural boundaries:
 - `src/installer/main.cpp`, `src/installer/resource.h`, `src/installer/UndulateSetup.rc`, `src/installer/UndulateSetup.manifest` — Native Win32 GUI single-file installer (`UndulateSetup-x64.exe`, `requireAdministrator`, PerMonitorV2 DPI-aware) embedding `undulate_payload.zip` as `RT_RCDATA` (`IDR_PAYLOAD_ZIP`) and extracting via `C:\Windows\System32\tar.exe`.
 - `installer/UndulateSetup.iss` — Optional Inno Setup script targeting `dist\UndulateSetup-x64.exe`.
 
-### `assets/`, `scripts/`, `tests/`
+### `assets/`, `scripts/`, `tools/`, `tests/`
 - `assets/autoeq_index.tsv` — 6,290-entry tab-separated AutoEq model index (`name\tsource\trelativeUrl`).
 - `assets/autoeq_bundled.tsv` — 18 bundled offline profiles (`name\tsource\trelativeUrl\tGraphicEQ:...`).
 - `assets/undulate-logo.png`, `assets/undulate.ico` — Application logo and Win32 icon.
+- `tools/device_probe.cpp` — Standalone Windows audio endpoint detection diagnostic CLI (`build\tools\device_probe.exe`, supports `--once`).
 - `scripts/build_and_test.ps1` — Builds all C++ targets via MSVC `cl.exe`/`rc.exe`, builds `src/web`, runs all 3 test executables, and runs `UndulateService.exe --list-endpoints`.
 - `scripts/build_dist.ps1` — Calls `build_and_test.ps1`, stages `dist\Undulate\`, and compiles `dist\UndulateSetup-x64.exe`.
 - `scripts/install_undulate.ps1`, `scripts/uninstall_undulate.ps1`, `scripts/verify_system.ps1` — Elevated PowerShell system install, uninstall/restore, and diagnostic verification scripts.
@@ -225,25 +226,25 @@ powershell -ExecutionPolicy Bypass -File scripts/uninstall_undulate.ps1
 Defined in `src/ipc/include/undulate/ipc/SharedDspState.hpp` and `SharedMemoryTransport.cpp`.
 
 ### Mapping Names & Permissions
-- **Primary mapping**: `Global\UndulateDspSharedMemory` (`kDefaultSharedMemoryNameW`).
-- **Fallback mapping**: `Local\UndulateDspSharedMemory` (`kLocalFallbackSharedMemoryNameW`), tried when `mappingName == nullptr` and `Global\` creation fails (e.g., if `Global\` cannot be created in an unprivileged environment before the service creates it).
+- **Primary mapping**: `Global\UndulateDspSharedMemoryV2` (`kDefaultSharedMemoryNameW`).
+- **Fallback mapping**: `Local\UndulateDspSharedMemoryV2` (`kLocalFallbackSharedMemoryNameW`), tried when `mappingName == nullptr` and `Global\` creation/mapping fails (e.g., if `Global\` cannot be created in an unprivileged environment before the service creates it).
 - **DACL (`createSharedMappingWithDacl`)**: SDDL `D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;AU)(A;;GA;;;WD)(A;;GA;;;AC)` plus explicit `GENERIC_ALL` ACE for `NT SERVICE\Audiosrv` via `LookupAccountNameW` + `SetEntriesInAclW`. This allows `LocalSystem` (`UndulateService`), `LOCAL SERVICE`/`Audiosrv` (`audiodg.exe`), `Authenticated Users` (`UndulateTray`), `Everyone`, and `ALL APPLICATION PACKAGES` to share the mapping across Session 0 and user sessions.
-- **Tray self-healing**: When `UndulateTray` starts before `UndulateService` creates the `Global\` mapping, `ProfileManager` may initially land on `Local\`. Both `TrayApp::createAndRun` and `TrayApp::syncDeviceAndVolume` call `profiles_.ensureGlobalSharedMemorySynced()` to upgrade to `Global\UndulateDspSharedMemory` once available and re-push active config.
+- **Tray self-healing**: When `UndulateTray` starts before `UndulateService` creates the `Global\` mapping, `ProfileManager` may initially land on `Local\`. Both `TrayApp::createAndRun` and `TrayApp::syncDeviceAndVolume` call `profiles_.ensureGlobalSharedMemorySynced()` to upgrade to `Global\UndulateDspSharedMemoryV2` once available and re-push active config.
 
 ### Layout & Single-Writer Seqlock Rules (`#pragma pack(push, 8)`)
-`SharedDspMemory` has `magic = 0x554E44554C415445ULL` (`"UNDULATE"`), `version = 1`, `structSize = sizeof(SharedDspMemory)`, and **three independent seqlock-protected regions** (odd sequence = writer active, even = consistent snapshot committed; readers retry up to 8 times):
+`SharedDspMemory` has `magic = 0x554E44554C415445ULL` (`"UNDULATE"`), `version = 2`, `structSize = sizeof(SharedDspMemory)`, and **three independent seqlock-protected regions** (odd sequence = writer active, even = consistent snapshot committed; readers retry up to 8 times):
 
 | Region | Sequence Field | Struct | Single Designated Writer | Readers |
 |---|---|---|---|---|
-| **Config** | `configSeq` | `SharedDspConfig` (`autoEqCurve[256]`, GEQ, EQ loudness, bass, virt, reverb, input gain, limiter, balance, `masterEnabled`, `bufferSize`) | **`ProfileManager`** (`UndulateTray.exe`) | `UndulateApo` (`readConfigIfChanged`) |
+| **Config** | `configSeq` | `SharedConfigTable` (`fallbackConfig`, `slotCount`, `slots[16]` keyed by normalized `endpointGuid[64]`) | **`ProfileManager`** (`UndulateTray.exe`) | `UndulateApo` (`readConfigForEndpoint`) |
 | **Runtime** | `runtimeSeq` | `SharedRuntimeInfo` (`activeEndpointId[128]`, `activeEndpointName[128]`, `windowsVolumeDb`, `windowsVolumeScalar`, `attachedEndpointCount`, `serviceRunning`) | **`EndpointMonitor`** when `publishSharedMemory == true` (`UndulateService.exe`) | `UndulateApo` (`readRuntimeInfoIfChanged`), `ProfileManager` fallback |
-| **Telemetry** | `telemetrySeq` | `SharedTelemetry` (`inputPeakDb`, `outputPeakDb`, `limiterGainReductionDb`, `computedAutoInputGainDb`, `sampleRate`, `bufferSize`, `processedFrames`, `active`) | **`UndulateApo`** (`audiodg.exe`) | `ProfileManager` (`buildStateJson`, `readTelemetry`) |
+| **Telemetry** | `telemetrySeq` | `SharedTelemetry` (`inputPeakDb`, `outputPeakDb`, `limiterGainReductionDb`, `computedAutoInputGainDb`, `sampleRate`, `bufferSize`, `processedFrames`, `lastAudioTickMs`, `activeEndpointGuid[64]`, `active`) | **`UndulateApo`** (`audiodg.exe`) | `ProfileManager` (`buildStateJson`, `readTelemetry`) |
 
-**Invariant**: Never have two components write to the same seqlock region. In particular, `EndpointMonitor` inside `UndulateTray.exe` is constructed with `EndpointMonitor(false, false)` so it **never** writes `runtimeSeq`, and `EndpointMonitor` **never** writes `configSeq`.
+**Invariant**: Never have two components write to the same seqlock region. In particular, `EndpointMonitor` inside `UndulateTray.exe` is constructed with `EndpointMonitor(false, false)` so it **never** writes `runtimeSeq`, and `EndpointMonitor` **never** writes `configSeq`. Also, idle `UndulateApo` instances only write `SharedTelemetry` when processing valid audio or when matching the active runtime/non-stale stream.
 
 ### `bypassSharedMemoryForExit()` Semantics
 - Called by `TrayApp` on `kCmdExit` before shutting down the tray and `UndulateService`.
-- Writes `SharedDspConfig` with `sCfg.masterEnabled = 0` directly to shared memory **without** modifying `deviceStates_` in memory or `devices.json` on disk.
+- Writes `SharedConfigTable` with `masterEnabled = 0` on `fallbackConfig` and every valid slot directly to shared memory **without** modifying `deviceStates_` in memory or `devices.json` on disk.
 - Result: `UndulateAPO` inside `audiodg.exe` immediately crossfades to clean dry audio (`masterEnabled == 0`), while the user's saved `masterEnabled` preference and per-device settings are preserved for the next launch.
 
 ---
@@ -260,14 +261,14 @@ Defined in `src/ipc/include/undulate/ipc/SharedDspState.hpp` and `SharedMemoryTr
 ### COM Aggregation & Format Negotiation
 - Windows Audio Engine instantiates APOs via COM aggregation (`CreateInstance(pUnkOuter, IID_IUnknown, ...)`). `UndulateApo` uses an `InnerUnknown` pattern: `nonDelegatingQueryInterface` returns `&innerUnknown_` for `IID_IUnknown` without delegating, while `QueryInterface`/`AddRef`/`Release` delegate to `pUnkOuter_`.
 - Only 32-bit IEEE float (`KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`, `1..8` channels, `8000..384000 Hz`) is accepted (`S_OK`). Other uncompressed formats (e.g., PCM16) return `S_FALSE` with a proposed IEEE float `AudioMediaTypeImpl` matching the opposite format's channel count, sample rate, and channel mask.
-- `Initialize()` validates `APOInitBaseStruct::clsid == CLSID_UndulateAPO` (when `pbyData != nullptr`), returns `APOERR_ALREADY_INITIALIZED` on repeat calls, and `APOERR_INVALID_APO_CLSID` on mismatch.
+- `Initialize()` validates `APOInitBaseStruct::clsid == CLSID_UndulateAPO` (when `pbyData != nullptr`), extracts the endpoint GUID (`endpointGuid_`) from `APOInitSystemEffects::pAPOEndpointProperties` (`PKEY_AudioEndpoint_GUID`) or `pDeviceCollection` so each APO instance selects its own endpoint's config slot from `SharedConfigTable`, returns `APOERR_ALREADY_INITIALIZED` on repeat calls, and returns `APOERR_INVALID_APO_CLSID` on mismatch.
 
 ### Endpoint Monitoring Threading & Lock Rules (`EndpointMonitor`)
 - **MTA COM**: `EndpointMonitor::start()` initializes `COINIT_MULTITHREADED`. Worker threads calling `EndpointMonitor` methods must also be COM-initialized (e.g., `HttpWsServer::handleClient` and `TrayApp::monitorThreadMain` call `CoInitializeEx(nullptr, COINIT_MULTITHREADED)`).
 - **Never hold `mutex_` or `bindMutex_` across COM calls that can block or re-enter**:
   - In `bindDefaultEndpoint()`, `pollDefaultEndpoint()`, `recreateEnumerator()`, `listActiveEndpoints()`, `unbindVolumeCallback()`, and `OnNotify()`, `EndpointMonitor` copies/AddRefs COM interface pointers under `mutex_`, releases `mutex_`, executes COM calls (`GetDefaultAudioEndpoint`, `Activate`, `GetMasterVolumeLevel`, `RegisterControlChangeNotify`, `Release`), and re-acquires `mutex_` only to swap pointers/fields.
   - `bindMutex_` serializes lifecycle transitions (`stop()`, `recreateEnumerator()`, `bindDefaultEndpoint()`).
-- **`eMultimedia`-first endpoint resolution**: `resolveDefaultRenderDevice` queries `GetDefaultAudioEndpoint(eRender, eMultimedia, ...)` first (matching media players/browsers/games), falling back to `eConsole`.
+- **Live-playback, jack-aware, and `eMultimedia`-first endpoint resolution**: `resolveSelectedRenderDevice` inspects all `DEVICE_STATE_ACTIVE` render endpoints via `IAudioMeterInformation::GetPeakValue()` and `IDeviceTopology` (`IKsJackDescription` / `IConnector::IsConnected`), preferring a single actively playing endpoint (`peak > 0.0005f` with `jack != 0`), then Windows `eMultimedia` default (`jack != 0`), then `eConsole` default (`jack != 0`), then `eMultimedia` fallback.
 - **Audiosrv disconnect recovery**: `pollDefaultEndpoint()` checks `isComDisconnectedError(hr)` (`RPC_E_DISCONNECTED`, `RPC_S_SERVER_UNAVAILABLE`, `RPC_S_CALL_FAILED`, `AUDCLNT_E_SERVICE_NOT_RUNNING`) and calls `recreateEnumerator()` + `bindDefaultEndpoint()` when `Audiosrv` restarts.
 - **Deferred registry hooking & `Audiosrv` restart**: `OnDeviceStateChanged` / `OnDeviceAdded` must **never** restart `Audiosrv` inside the WASAPI COM callback! Instead, they set `rescanNeeded_.store(true)`, and the `UndulateService` worker loop (`main.cpp`) consumes `consumeRescanNeeded()` and calls `rescanAndHookIfNeeded()` outside any COM callback.
 
@@ -310,8 +311,7 @@ Resolved via `FOLDERID_RoamingAppData` + `\Undulate` in `src/tray/src/main.cpp` 
 - `GET /ws` (Upgrade: `websocket`) — RFC 6455 WebSocket; sends initial `{"type":"state","payload":<state>}` on connect and broadcasts updated `state` messages on every mutation/device/volume change. Handles Ping (`0x9` → Pong `0xA`) and Close (`0x8`).
 - `GET /api/state` — Returns full `AppState` (`device`, `config`, `settings`, `profiles`, `customGeqPresets`, `telemetry`).
 - `GET /api/curve-preview` — Returns 97 log-spaced points (`20 Hz..20 kHz`): `frequencies`, `autoEqDb`, `graphicEqDb`, `equalLoudnessDb`, `combinedDb`.
-- `GET /api/devices` — Enumerates active render devices (`id`, `name`, `isDefault`, `isHooked`, `volumeDb`).
-- `POST /api/device/set-default` — `{ deviceId, deviceName }` → calls `EndpointMonitor::setDefaultEndpoint`, switches `ProfileManager` active device, triggers tray sync.
+- `GET /api/devices` — Read-only enumeration of active render devices (`id`, `name`, `isDefault`, `isHooked`, `volumeDb`). Output selection is managed by Windows (Tray & Web UI display the active Windows output read-only).
 - `POST /api/config` — Partial `DspConfig` JSON patch → applies & persists config, writes shared memory, broadcasts state.
 - `POST /api/device/select-profile` — `{ profileId }` (empty string turns AutoEq off) → activates profile for active device.
 - `POST /api/profiles/import` — `{ name, text }` → parses `GraphicEQ:`, saves profile, activates it.
